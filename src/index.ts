@@ -1,6 +1,7 @@
 import {
   dashboardAuthError,
   deleteDashboardExpense,
+  deleteUnansweredQuestion,
   exportExpensesCsv,
   exportUnansweredQuestions,
   getDashboardData,
@@ -10,14 +11,20 @@ import {
 import { processEvents, verifySignature } from "./line.ts";
 import type { Env, LineWebhookEvent } from "./shared.ts";
 
+/**
+ * Cloudflare Worker 的 HTTP 入口。
+ * 儀表板與管理 API 先檢查 Basic Auth；LINE webhook 則先驗簽，再交由事件模組處理。
+ */
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
+    // 健康檢查只回傳服務狀態，不讀取或回傳任何使用者資料。
     if (request.method === "GET" && url.pathname === "/") {
       return Response.json({ status: "ok", service: "line-ai-ledger" });
     }
 
+    // 儀表板 HTML 與其所有資料／操作 API 都必須先通過同一個密碼驗證。
     if (url.pathname === "/dashboard" || url.pathname === "/dashboard.html") {
       if (request.method !== "GET") {
         return new Response("Method not allowed", { status: 405 });
@@ -79,6 +86,20 @@ export default {
       );
     }
 
+    const unansweredQuestionIdMatch = /^\/api\/unanswered-questions\/([^/]+)$/.exec(
+      url.pathname,
+    );
+    if (unansweredQuestionIdMatch) {
+      if (request.method !== "DELETE") {
+        return new Response("Method not allowed", { status: 405 });
+      }
+      const authError = dashboardAuthError(request, env);
+      if (authError) {
+        return authError;
+      }
+      return deleteUnansweredQuestion(unansweredQuestionIdMatch[1], env);
+    }
+
     if (url.pathname === "/api/expenses/undo") {
       if (request.method !== "POST") {
         return new Response("Method not allowed", { status: 405 });
@@ -106,6 +127,7 @@ export default {
       return new Response("Not found", { status: 404 });
     }
 
+    // LINE 簽章是依原始 body 計算；必須先驗簽，再解析 JSON，避免驗證不同內容。
     const rawBody = await request.text();
     const signature = request.headers.get("x-line-signature");
     if (!signature || !(await verifySignature(rawBody, signature, env.LINE_CHANNEL_SECRET))) {
@@ -124,6 +146,7 @@ export default {
       return new Response("Invalid webhook payload", { status: 400 });
     }
 
+    // 將事件處理交給 Workers 背景工作，讓 webhook 能及時回覆 LINE。
     ctx.waitUntil(
       processEvents(events, env).catch((error: unknown) => {
         console.error("LINE webhook event processing failed", error);

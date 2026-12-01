@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import worker from "../src/index.ts";
+import { replyToLine } from "../src/line.ts";
 
 const USER_ID = "allowed-user";
 const SECRET = "test-line-secret";
 
 function isGeminiApiUrl(url) {
   try {
-    return new URL(String(url)).hostname === "generativelanguage.googleapis.com";
+    const parsed = new URL(String(url));
+    return (
+      parsed.hostname === "generativelanguage.googleapis.com" ||
+      (parsed.hostname === "gateway.ai.cloudflare.com" && parsed.pathname.includes("/google-ai-studio/"))
+    );
   } catch {
     return false;
   }
@@ -19,6 +24,14 @@ test("Gemini API URL matching uses the exact hostname", () => {
     true,
   );
   assert.equal(
+    isGeminiApiUrl("https://generativelanguage.googleapis.com/v1/models/gemini-3.1-flash-lite:generateContent"),
+    true,
+  );
+  assert.equal(
+    isGeminiApiUrl("https://gateway.ai.cloudflare.com/v1/account/gateway/google-ai-studio/v1/models/model:generateContent"),
+    true,
+  );
+  assert.equal(
     isGeminiApiUrl("https://generativelanguage.googleapis.com.evil.example/v1beta/interactions"),
     false,
   );
@@ -27,6 +40,87 @@ test("Gemini API URL matching uses the exact hostname", () => {
     false,
   );
   assert.equal(isGeminiApiUrl("not a url"), false);
+});
+
+test("Gemini requests use the configured AI Gateway URL", async () => {
+  const database = new FakeDatabase();
+  const originalFetch = globalThis.fetch;
+  let gatewayUrl = null;
+  let googleApiKey = null;
+  let gatewayAuthorization = null;
+  let gatewayBody = null;
+  globalThis.fetch = async (url, options) => {
+    if (isGeminiApiUrl(url)) {
+      gatewayUrl = String(url);
+      googleApiKey = options.headers["x-goog-api-key"];
+      gatewayAuthorization = options.headers["cf-aig-authorization"];
+      gatewayBody = JSON.parse(options.body);
+      return makeModelResponse({ intent: "monthly_total" });
+    }
+    return new Response(null, { status: 200 });
+  };
+  try {
+    await sendWebhook(database, "這個月花多少", "event-ai-gateway");
+    assert.equal(
+      gatewayUrl,
+      "https://gateway.ai.cloudflare.com/v1/e4b0ef5cca27049d5d815eb165af0193/default/google-ai-studio/v1/models/gemini-3.1-flash-lite:generateContent",
+    );
+    assert.equal(googleApiKey, "test-key");
+    assert.equal(gatewayAuthorization, "Bearer test-gateway-token");
+    assert.equal(gatewayBody.contents[0].parts[0].text, "這個月花多少");
+    assert.equal(gatewayBody.systemInstruction.parts.length, 1);
+    assert.match(gatewayBody.systemInstruction.parts[0].text, /若無法可靠判斷類別，輸出/);
+    assert.match(gatewayBody.systemInstruction.parts[0].text, /購物、吃喝、交通、娛樂、生活、學習、醫療、投資、旅行/);
+    assert.equal(gatewayBody.generationConfig.responseMimeType, "application/json");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Gemini network timeouts stop after bounded retries and use fallback reply", async () => {
+  const database = new FakeDatabase();
+  const replies = [];
+  const originalFetch = globalThis.fetch;
+  let geminiRequests = 0;
+  globalThis.fetch = async (url, options) => {
+    if (isGeminiApiUrl(url)) {
+      geminiRequests += 1;
+      throw new DOMException("The operation was aborted due to timeout", "AbortError");
+    }
+    replies.push(JSON.parse(options.body));
+    return new Response(null, { status: 200 });
+  };
+  try {
+    await sendWebhook(database, "測試無法處理的訊息", "event-gemini-timeout");
+    assert.equal(geminiRequests, 3);
+    assert.equal(replies.length, 1);
+    assert.match(
+      JSON.stringify(replies[0]),
+      /目前無法處理這則訊息|目前模型無法使用|指令格式/,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("LINE replies normalize empty text and empty message arrays", async () => {
+  const originalFetch = globalThis.fetch;
+  const payloads = [];
+  globalThis.fetch = async (_url, options) => {
+    payloads.push(JSON.parse(options.body));
+    return new Response(null, { status: 200 });
+  };
+  try {
+    await replyToLine("reply-empty-array", [], "test-token");
+    await replyToLine("reply-empty-text", "   ", "test-token");
+    assert.equal(payloads[0].messages.length, 1);
+    assert.equal(payloads[0].messages[0].type, "text");
+    assert.match(payloads[0].messages[0].text, /目前無法產生回覆/);
+    assert.equal(payloads[1].messages.length, 1);
+    assert.match(payloads[1].messages[0].text, /目前無法產生回覆/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 class FakeStatement {
@@ -72,6 +166,22 @@ class FakeStatement {
     if (query.includes("FROM pending_expenses")) {
       return this.database.pendingExpenses.get(this.values[0]) ?? null;
     }
+    if (query.includes("FROM pending_expense_category_corrections")) {
+      return this.database.pendingExpenseCategoryCorrections.get(this.values[0]) ?? null;
+    }
+    if (query.includes("FROM pending_expense_category_selections")) {
+      return this.database.pendingExpenseCategorySelections.has(this.values[0])
+        ? { user_id: this.values[0] }
+        : null;
+    }
+    if (query.includes("FROM pending_expense_category_requests")) {
+      return this.database.pendingExpenseCategoryRequests.get(this.values[0]) ?? null;
+    }
+    if (query.includes("FROM expense_category_learnings")) {
+      const [userId, itemKey] = this.values;
+      const category = this.database.expenseCategoryLearnings.get(`${userId}|${itemKey}`);
+      return category ? { category } : null;
+    }
     if (query.includes("FROM monthly_expense_list_sessions")) {
       return this.database.monthlyListSessions.get(this.values[0]) ?? null;
     }
@@ -80,10 +190,11 @@ class FakeStatement {
     }
     if (query.includes("FROM unanswered_questions") && query.includes("COUNT(*)")) {
       const month = this.values[0];
+      const questions = this.database.unansweredQuestions;
       return {
-        count: this.database.unansweredQuestions.filter(
-          (item) => item.created_at.slice(0, 7) === month,
-        ).length,
+        count: query.includes("strftime('%Y-%m'")
+          ? questions.filter((item) => item.created_at.slice(0, 7) === month).length
+          : questions.length,
       };
     }
     if (query.includes("FROM gemini_usage")) {
@@ -96,6 +207,20 @@ class FakeStatement {
     }
     if (query.includes("FROM line_rich_menu_config")) {
       return this.database.richMenuConfig;
+    }
+    if (
+      query.includes("COUNT(*) AS count FROM expenses") &&
+      query.includes("substr(occurred_at, 1, 10) BETWEEN ? AND ?")
+    ) {
+      const [userId, from, to] = this.values;
+      return {
+        count: this.database.expenses.filter(
+          (item) =>
+            item.user_id === userId &&
+            item.occurred_at.slice(0, 10) >= from &&
+            item.occurred_at.slice(0, 10) <= to,
+        ).length,
+      };
     }
     if (query.includes("COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count")) {
       const [, month] = this.values;
@@ -116,6 +241,22 @@ class FakeStatement {
 
   async all() {
     const query = this.query;
+    if (query.includes("substr(occurred_at, 1, 10) BETWEEN ? AND ?")) {
+      const [userId, from, to, limit, offset] = this.values;
+      const results = this.database.expenses
+        .filter(
+          (item) =>
+            item.user_id === userId &&
+            item.occurred_at.slice(0, 10) >= from &&
+            item.occurred_at.slice(0, 10) <= to,
+        )
+        .sort(
+          (left, right) =>
+            right.occurred_at.localeCompare(left.occurred_at) || right.id - left.id,
+        )
+        .slice(offset, offset + limit);
+      return { results };
+    }
     if (
       query.includes("ORDER BY occurred_at DESC, id DESC LIMIT ? OFFSET ?") &&
       query.includes("substr(occurred_at, 1, 7) = ?")
@@ -133,7 +274,11 @@ class FakeStatement {
     if (query.includes("SELECT id, question, created_at FROM unanswered_questions")) {
       const month = this.values[0];
       const questions = this.database.unansweredQuestions
-        .filter((item) => item.created_at.slice(0, 7) === month)
+        .filter(
+          (item) =>
+            !query.includes("strftime('%Y-%m'") ||
+            item.created_at.slice(0, 7) === month,
+        )
         .sort((left, right) =>
           query.includes("ORDER BY created_at ASC")
             ? left.id - right.id
@@ -228,7 +373,12 @@ class FakeStatement {
     }
     if (query.startsWith("INSERT INTO gemini_usage")) return { meta: { changes: 1 } };
     if (query.startsWith("DELETE FROM unanswered_questions")) {
-      return { meta: { changes: 0 } };
+      const index = this.database.unansweredQuestions.findIndex(
+        (item) => item.id === values[0],
+      );
+      if (index < 0) return { meta: { changes: 0 } };
+      this.database.unansweredQuestions.splice(index, 1);
+      return { meta: { changes: 1 } };
     }
     if (query.startsWith("INSERT INTO unanswered_questions")) {
       const item = {
@@ -242,7 +392,7 @@ class FakeStatement {
     if (query.startsWith("INSERT INTO line_rich_menu_config")) {
       this.database.richMenuConfig = {
         rich_menu_id: values[0],
-        image_uploaded: 0,
+        image_uploaded: query.includes("VALUES (1, ?, 1)") ? 1 : 0,
       };
       return { meta: { changes: 1 } };
     }
@@ -277,9 +427,49 @@ class FakeStatement {
       });
       return { meta: { changes: 1 } };
     }
+    if (query.startsWith("UPDATE pending_expenses SET category = ?")) {
+      const pending = this.database.pendingExpenses.get(values[1]);
+      if (pending) pending.category = values[0];
+      return { meta: { changes: pending ? 1 : 0 } };
+    }
     if (query.startsWith("DELETE FROM pending_expenses")) {
       const deleted = this.database.pendingExpenses.delete(values[0]);
       return { meta: { changes: deleted ? 1 : 0 } };
+    }
+    if (query.startsWith("INSERT INTO pending_expense_category_corrections")) {
+      this.database.pendingExpenseCategoryCorrections.set(values[0], {
+        item_key: values[1],
+        category: values[2],
+      });
+      return { meta: { changes: 1 } };
+    }
+    if (query.startsWith("DELETE FROM pending_expense_category_corrections")) {
+      const deleted = this.database.pendingExpenseCategoryCorrections.delete(values[0]);
+      return { meta: { changes: deleted ? 1 : 0 } };
+    }
+    if (query.startsWith("INSERT INTO pending_expense_category_selections")) {
+      this.database.pendingExpenseCategorySelections.add(values[0]);
+      return { meta: { changes: 1 } };
+    }
+    if (query.startsWith("DELETE FROM pending_expense_category_selections")) {
+      const deleted = this.database.pendingExpenseCategorySelections.delete(values[0]);
+      return { meta: { changes: deleted ? 1 : 0 } };
+    }
+    if (query.startsWith("INSERT INTO pending_expense_category_requests")) {
+      this.database.pendingExpenseCategoryRequests.set(values[0], {
+        amount: values[1],
+        description: values[2],
+        occurred_at: values[3],
+      });
+      return { meta: { changes: 1 } };
+    }
+    if (query.startsWith("DELETE FROM pending_expense_category_requests")) {
+      const deleted = this.database.pendingExpenseCategoryRequests.delete(values[0]);
+      return { meta: { changes: deleted ? 1 : 0 } };
+    }
+    if (query.startsWith("INSERT INTO expense_category_learnings")) {
+      this.database.expenseCategoryLearnings.set(`${values[0]}|${values[1]}`, values[2]);
+      return { meta: { changes: 1 } };
     }
     if (query.startsWith("INSERT INTO pending_expense_deletions")) {
       this.database.pendingDeletions.set(values[0], values[1]);
@@ -341,6 +531,10 @@ class FakeDatabase {
     this.pendingEdits = new Map();
     this.pendingEditTargets = new Map();
     this.pendingExpenses = new Map();
+    this.pendingExpenseCategoryCorrections = new Map();
+    this.pendingExpenseCategorySelections = new Set();
+    this.pendingExpenseCategoryRequests = new Map();
+    this.expenseCategoryLearnings = new Map();
     this.monthlyListSessions = new Map();
     this.quickExpenseSessions = new Map();
     this.expenses = [];
@@ -364,6 +558,8 @@ class FakeDatabase {
 function makeEnv(database) {
   return {
     DB: database,
+    AI_GATEWAY_URL: "https://gateway.ai.cloudflare.com/v1/e4b0ef5cca27049d5d815eb165af0193/default/google-ai-studio",
+    CF_AIG_TOKEN: "test-gateway-token",
     GEMINI_API_KEY: "test-key",
     LINE_ALLOWED_USER_ID: USER_ID,
     LINE_CHANNEL_ACCESS_TOKEN: "test-access-token",
@@ -379,8 +575,8 @@ function makeEnv(database) {
 
 function makeModelResponse(intent) {
   return Response.json({
-    steps: [{ type: "model_output", content: [{ type: "text", text: JSON.stringify(intent) }] }],
-    usage: { total_input_tokens: 1, total_output_tokens: 1, total_tokens: 2 },
+    candidates: [{ content: { parts: [{ text: JSON.stringify(intent) }] } }],
+    usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
   });
 }
 
@@ -448,6 +644,16 @@ function currentTaipeiMonthDay(day) {
   return `${year}-${month}-${String(day).padStart(2, "0")}`;
 }
 
+function currentTaipeiDate() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Taipei",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  return `${parts.find((part) => part.type === "year").value}-${parts.find((part) => part.type === "month").value}-${parts.find((part) => part.type === "day").value}`;
+}
+
 test("duplicate LINE webhook events are processed only once", async () => {
   const database = new FakeDatabase();
   const replies = [];
@@ -478,7 +684,7 @@ test("manual commands work during model outages and model recovery is detected",
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
     if (isGeminiApiUrl(url)) {
-      if (JSON.parse(options.body).input.startsWith("指令記帳")) {
+      if (JSON.parse(options.body).contents[0].parts[0].text.startsWith("指令記帳")) {
         return Response.json({ error: { message: "temporarily unavailable" } }, { status: 503 });
       }
       return makeModelResponse({ intent: "monthly_total" });
@@ -487,7 +693,7 @@ test("manual commands work during model outages and model recovery is detected",
     return new Response(null, { status: 200 });
   };
   try {
-    await sendWebhook(database, "指令記帳 120 餐飲 午餐", "event-model-down");
+    await sendWebhook(database, "指令記帳 120 吃喝 午餐", "event-model-down");
     assert.equal(database.pendingExpenses.get(USER_ID).amount, 120);
     assert.ok(JSON.stringify(replies[0]).includes("切換至指令記帳模式"));
     assert.equal(database.modelStatus.available, 0);
@@ -504,13 +710,54 @@ test("manual commands work during model outages and model recovery is detected",
   }
 });
 
+test("Gemini retries transient 499 and 503 responses before processing a message", async () => {
+  const database = new FakeDatabase();
+  const replies = [];
+  const originalFetch = globalThis.fetch;
+  let geminiRequests = 0;
+  const geminiUrls = [];
+  globalThis.fetch = async (url, options) => {
+    if (isGeminiApiUrl(url)) {
+      geminiRequests += 1;
+      geminiUrls.push(String(url));
+      if (geminiRequests === 1) {
+        return new Response("upstream request closed", {
+          status: 499,
+          headers: { "retry-after": "0" },
+        });
+      }
+      if (geminiRequests === 2) {
+        return new Response("temporarily unavailable", {
+          status: 503,
+          headers: { "retry-after": "0" },
+        });
+      }
+      return makeModelResponse({ intent: "monthly_total" });
+    }
+    replies.push(JSON.parse(options.body));
+    return new Response(null, { status: 200 });
+  };
+  try {
+    await sendWebhook(database, "這個月花多少", "event-gemini-retry");
+    assert.equal(geminiRequests, 3);
+    assert.match(geminiUrls[0], /gemini-3\.1-flash-lite/);
+    assert.match(geminiUrls[1], /gemini-3\.1-flash-lite/);
+    assert.match(geminiUrls[2], /gemini-3\.5-flash-lite/);
+    assert.equal(replies.length, 1);
+    assert.match(JSON.stringify(replies[0]), /支出共/);
+    assert.equal(database.unansweredQuestions.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("deletion requires confirmation and only affects the matched user's expense", async () => {
   const database = new FakeDatabase();
   database.expenses.push({
     id: 1,
     user_id: USER_ID,
     amount: 120,
-    category: "餐飲",
+    category: "吃喝",
     description: "午餐",
     occurred_at: "2026-10-12T04:00:00.000Z",
   });
@@ -518,7 +765,7 @@ test("deletion requires confirmation and only affects the matched user's expense
     id: 2,
     user_id: "another-user",
     amount: 500,
-    category: "餐飲",
+    category: "吃喝",
     description: "午餐",
     occurred_at: "2026-10-12T04:00:00.000Z",
   });
@@ -560,7 +807,7 @@ test("editing an expense is staged until the user confirms", async () => {
     id: 1,
     user_id: USER_ID,
     amount: 120,
-    category: "餐飲",
+    category: "吃喝",
     description: "午餐",
     occurred_at: "2026-10-12T04:00:00.000Z",
   });
@@ -677,7 +924,7 @@ test("monthly expense list is a paginated visual Flex message", async () => {
       id: index,
       user_id: USER_ID,
       amount: index * 100,
-      category: index % 2 === 0 ? "交通" : "餐飲",
+      category: index % 2 === 0 ? "交通" : "吃喝",
       description: `品項${index}`,
       occurred_at: `${currentTaipeiMonth()}-${String(index).padStart(2, "0")}T04:00:00.000Z`,
     });
@@ -721,7 +968,7 @@ test("LINE chart response is a labeled horizontal bar chart with amounts", async
       id: 1,
       user_id: USER_ID,
       amount: 1200,
-      category: "餐飲",
+      category: "吃喝",
       description: "午餐",
       occurred_at: `${currentTaipeiMonth()}-12T04:00:00.000Z`,
     },
@@ -749,11 +996,156 @@ test("LINE chart response is a labeled horizontal bar chart with amounts", async
     assert.equal(chart.type, "flex");
     assert.match(chart.altText, /長條圖/);
     const chartText = JSON.stringify(chart.contents);
-    assert.match(chartText, /餐飲/);
+    assert.match(chartText, /吃喝/);
     assert.match(chartText, /交通/);
     assert.match(chartText, /NT\$1,200/);
     assert.match(chartText, /NT\$300/);
     assert.doesNotMatch(chartText, /金額（X 軸）|NT\$600/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("category corrections are learned only after confirmation and override future model guesses", async () => {
+  const database = new FakeDatabase();
+  const replies = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (isGeminiApiUrl(url)) {
+      const request = JSON.parse(options.body);
+      const input = request.contents[0].parts[0].text;
+      return makeModelResponse({
+        intent: "expense",
+        amount: input.includes("80") ? 80 : input.includes("公車") ? 45 : 120,
+        category: "購物",
+        description: input.includes("公車") ? "公車" : "拿鐵",
+        date: currentTaipeiDate(),
+      });
+    }
+    replies.push(JSON.parse(options.body));
+    return new Response(null, { status: 200 });
+  };
+  try {
+    await sendWebhook(database, "拿鐵 120", "event-category-learning-first");
+    const initialPreview = replies[0].messages[0];
+    assert.match(initialPreview.text, /購物｜拿鐵/);
+    assert.deepEqual(
+      initialPreview.quickReply.items.map((item) => item.action.label),
+      ["確認記帳", "取消", "更改類別"],
+    );
+
+    await sendWebhook(database, "更改類別", "event-category-learning-options");
+    assert.deepEqual(
+      replies[1].messages[0].quickReply.items
+        .map((item) => item.action.text)
+        .slice(0, 9),
+      ["購物", "吃喝", "交通", "娛樂", "生活", "學習", "醫療", "投資", "旅行"],
+    );
+
+    await sendWebhook(database, "吃喝", "event-category-learning-select");
+    assert.equal(database.pendingExpenses.get(USER_ID).category, "吃喝");
+    assert.equal(database.expenseCategoryLearnings.size, 0);
+    assert.match(replies[2].messages[0].text, /吃喝｜拿鐵/);
+    assert.deepEqual(
+      replies[2].messages[0].quickReply.items.map((item) => item.action.label),
+      ["確認記帳", "取消", "更改類別"],
+    );
+
+    await sendWebhook(database, "確認", "event-category-learning-confirm");
+    assert.equal(database.expenses[0].category, "吃喝");
+    assert.equal(database.expenseCategoryLearnings.get(`${USER_ID}|拿鐵`), "吃喝");
+
+    await sendWebhook(database, "拿鐵 80", "event-category-learning-repeat");
+    assert.equal(database.pendingExpenses.get(USER_ID).amount, 80);
+    assert.equal(database.pendingExpenses.get(USER_ID).category, "吃喝");
+    assert.match(replies[4].messages[0].text, /吃喝｜拿鐵/);
+
+    await sendWebhook(database, "公車 45", "event-category-learning-cancel-start");
+    await sendWebhook(database, "更改類別", "event-category-learning-cancel-options");
+    await sendWebhook(database, "交通", "event-category-learning-cancel-select");
+    await sendWebhook(database, "取消", "event-category-learning-cancel");
+    assert.equal(database.expenseCategoryLearnings.has(`${USER_ID}|公車`), false);
+    assert.equal(database.pendingExpenses.has(USER_ID), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("unknown expense categories prompt choices for spaced and unspaced amount formats", async () => {
+  const database = new FakeDatabase();
+  const replies = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (isGeminiApiUrl(url)) {
+      const input = JSON.parse(options.body).contents[0].parts[0].text;
+      if (input === "iPhone15") {
+        return makeModelResponse({
+          intent: "expense",
+          amount: 15,
+          category: "未分類",
+          description: "iPhone",
+          date: currentTaipeiDate(),
+        });
+      }
+      return makeModelResponse({ intent: "unknown" });
+    }
+    replies.push(JSON.parse(options.body));
+    return new Response(null, { status: 200 });
+  };
+  try {
+    const inputs = [
+      { text: "手搖飲 120", description: "手搖飲", amount: 120 },
+      { text: "便當     150", description: "便當", amount: 150 },
+      { text: "捷運45", description: "捷運", amount: 45 },
+      { text: "iPhone15", description: "iPhone", amount: 15 },
+      { text: "80   雨傘", description: "雨傘", amount: 80 },
+      { text: "NT$ 1,200 咖啡機", description: "咖啡機", amount: 1200 },
+    ];
+    for (let index = 0; index < inputs.length; index += 1) {
+      const input = inputs[index];
+      await sendWebhook(database, input.text, `event-unknown-category-${index}`);
+      const prompt = replies.at(-1).messages[0];
+      assert.equal(
+        prompt.text,
+        "無法可靠判斷這筆記帳的類別，於下方選項選擇類別：",
+      );
+      assert.deepEqual(
+        prompt.quickReply.items.map((item) => item.action.label),
+        ["購物", "吃喝", "交通", "娛樂", "生活", "學習", "醫療", "投資", "旅行", "取消"],
+      );
+      assert.equal(database.pendingExpenses.has(USER_ID), false);
+      assert.deepEqual(database.pendingExpenseCategoryRequests.get(USER_ID), {
+        amount: input.amount,
+        description: input.description,
+        occurred_at: `${currentTaipeiDate()}T04:00:00.000Z`,
+      });
+
+      await sendWebhook(database, "吃喝", `event-unknown-category-select-${index}`);
+      const preview = replies.at(-1).messages[0];
+      assert.ok(
+        preview.text.includes(`吃喝｜${input.description}｜NT$${input.amount}`),
+      );
+      assert.deepEqual(
+        preview.quickReply.items.map((item) => item.action.label),
+        ["確認記帳", "取消", "更改類別"],
+      );
+      assert.equal(database.pendingExpenseCategoryRequests.has(USER_ID), false);
+      assert.equal(database.pendingExpenses.get(USER_ID).description, input.description);
+
+      if (index === 0) {
+        await sendWebhook(database, "確認", "event-unknown-category-confirm");
+        assert.equal(database.expenses[0].category, "吃喝");
+        assert.equal(database.expenseCategoryLearnings.get(`${USER_ID}|手搖飲`), "吃喝");
+      } else {
+        await sendWebhook(database, "取消", `event-unknown-category-cancel-${index}`);
+      }
+    }
+
+    assert.equal(database.expenses.length, 1);
+    assert.equal(database.unansweredQuestions.length, 0);
+    assert.equal(database.expenseCategoryLearnings.has(`${USER_ID}|捷運`), false);
+    assert.equal(database.expenseCategoryLearnings.has(`${USER_ID}|雨傘`), false);
+    assert.equal(database.expenseCategoryLearnings.has(`${USER_ID}|咖啡機`), false);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -774,6 +1166,9 @@ test("unknown questions are saved in D1 and shown in the authenticated dashboard
     await sendWebhook(database, "能不能幫我規劃一趟旅行", "event-unanswered-question");
     assert.equal(database.unansweredQuestions.length, 1);
     assert.equal(database.unansweredQuestions[0].question, "能不能幫我規劃一趟旅行");
+    assert.equal(database.pendingExpenses.has(USER_ID), false);
+    assert.match(replies[0].messages[0].text, /尚未建立記帳/);
+    assert.match(replies[0].messages[0].text, /購物、吃喝、交通、娛樂、生活、學習、醫療、投資、旅行/);
 
     const dashboardResponse = await worker.fetch(
       new Request("https://worker.test/api/dashboard?page=1", {
@@ -835,6 +1230,69 @@ test("unknown questions are saved in D1 and shown in the authenticated dashboard
   }
 });
 
+test("dashboard lists all saved unanswered questions and deletes only an authorized selected item", async () => {
+  const database = new FakeDatabase();
+  database.unansweredQuestions.push(
+    { id: 1, question: "目前月份問題", created_at: `${currentTaipeiMonth()}-15 12:00:00` },
+    { id: 2, question: "較早月份問題", created_at: "2000-01-15 12:00:00" },
+  );
+  const env = makeEnv(database);
+  const authHeaders = {
+    Authorization: `Basic ${btoa("admin:dashboard-password")}`,
+  };
+  const unauthenticatedDelete = await worker.fetch(
+    new Request("https://worker.test/api/unanswered-questions/1", {
+      method: "DELETE",
+    }),
+    env,
+    { waitUntil: () => {} },
+  );
+  assert.equal(unauthenticatedDelete.status, 401);
+
+  const dashboardResponse = await worker.fetch(
+    new Request("https://worker.test/api/dashboard?page=1", { headers: authHeaders }),
+    env,
+    { waitUntil: () => {} },
+  );
+  const dashboard = await dashboardResponse.json();
+  assert.equal(dashboard.unanswered.count, 2);
+  assert.deepEqual(
+    dashboard.unanswered.recent.map((item) => item.question),
+    ["較早月份問題", "目前月份問題"],
+  );
+
+  const invalidIdResponse = await worker.fetch(
+    new Request("https://worker.test/api/unanswered-questions/01", {
+      method: "DELETE",
+      headers: authHeaders,
+    }),
+    env,
+    { waitUntil: () => {} },
+  );
+  assert.equal(invalidIdResponse.status, 400);
+
+  const deleteResponse = await worker.fetch(
+    new Request("https://worker.test/api/unanswered-questions/1", {
+      method: "DELETE",
+      headers: authHeaders,
+    }),
+    env,
+    { waitUntil: () => {} },
+  );
+  assert.equal(deleteResponse.status, 200);
+  assert.deepEqual(database.unansweredQuestions.map((item) => item.id), [2]);
+
+  const missingResponse = await worker.fetch(
+    new Request("https://worker.test/api/unanswered-questions/1", {
+      method: "DELETE",
+      headers: authHeaders,
+    }),
+    env,
+    { waitUntil: () => {} },
+  );
+  assert.equal(missingResponse.status, 404);
+});
+
 test("processing failures are recorded when the fallback reply is sent", async () => {
   const database = new FakeDatabase();
   const prepare = database.prepare.bind(database);
@@ -868,7 +1326,7 @@ test("processing failures are recorded when the fallback reply is sent", async (
   }
 });
 
-test("function menu guides quick entry through amount, category, item, and date picker", async () => {
+test("function menu only shows report actions while quick entry still works directly", async () => {
   const database = new FakeDatabase();
   const replies = [];
   const originalFetch = globalThis.fetch;
@@ -881,12 +1339,19 @@ test("function menu guides quick entry through amount, category, item, and date 
     const menuMessage = replies[0].messages[0];
     assert.deepEqual(
       menuMessage.quickReply.items.map((item) => item.action.text),
-      ["快速記帳", "修改記帳", "本月支出明細", "本月支出長條圖"],
+      ["本月支出明細", "本月支出長條圖"],
     );
 
     await sendWebhook(database, "快速記帳", "event-quick-entry");
     assert.match(replies[1].messages[0].text, /請輸入金額/);
     await sendWebhook(database, "250", "event-quick-entry-amount");
+    assert.deepEqual(
+      replies[2].messages[0].quickReply.items
+        .map((item) => item.action.text)
+        .filter((text) => text.startsWith("快速記帳類型:"))
+        .map((text) => text.slice("快速記帳類型:".length)),
+      ["購物", "吃喝", "交通", "娛樂", "生活", "學習", "醫療", "投資", "旅行"],
+    );
     assert.ok(replies[2].messages[0].quickReply.items.some(
       (item) => item.action.text === "快速記帳類型:交通",
     ));
@@ -908,6 +1373,192 @@ test("function menu guides quick entry through amount, category, item, and date 
     await sendWebhook(database, "確認", "event-quick-entry-confirm");
     assert.equal(database.expenses[0].amount, 250);
     assert.equal(database.expenses[0].occurred_at, "2026-11-16T04:00:00.000Z");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("greetings and unclear repair requests receive helpful replies without being logged as unanswered", async () => {
+  const database = new FakeDatabase();
+  const replies = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, options) => {
+    replies.push(JSON.parse(options.body));
+    return new Response(null, { status: 200 });
+  };
+  try {
+    await sendWebhook(database, "嗨", "event-greeting");
+    await sendWebhook(database, "修理", "event-repair-clarification");
+    await sendWebhook(database, "刪除所有記帳", "event-bulk-delete");
+    await sendWebhook(database, "10月", "event-month-clarification");
+
+    assert.match(replies[0].messages[0].text, /你好/);
+    assert.match(replies[1].messages[0].text, /請補充品項與金額/);
+    assert.match(replies[2].messages[0].text, /不支援一次刪除所有記帳/);
+    assert.match(replies[3].messages[0].text, /10月統計/);
+    assert.equal(database.expenses.length, 0);
+    assert.equal(database.unansweredQuestions.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("month-specific summary, expense list, and chart use the requested month", async () => {
+  const database = new FakeDatabase();
+  const month = currentTaipeiMonth();
+  const [yearText, monthText] = month.split("-");
+  const monthNumber = Number(monthText);
+  const previousMonth =
+    monthNumber === 1
+      ? `${Number(yearText) - 1}-12`
+      : `${yearText}-${String(monthNumber - 1).padStart(2, "0")}`;
+  const [previousYear, previousMonthNumberText] = previousMonth.split("-");
+  const previousMonthNumber = Number(previousMonthNumberText);
+  database.expenses.push(
+    {
+      id: 1,
+      user_id: USER_ID,
+      amount: 500,
+      category: "生活",
+      description: "水龍頭修理",
+      occurred_at: `${previousMonth}-17T04:00:00.000Z`,
+    },
+    {
+      id: 2,
+      user_id: USER_ID,
+      amount: 200,
+      category: "吃喝",
+      description: "本月午餐",
+      occurred_at: `${month}-18T04:00:00.000Z`,
+    },
+  );
+  const replies = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (isGeminiApiUrl(url)) {
+      throw new Error("Month-specific local commands must not call Gemini.");
+    }
+    replies.push(JSON.parse(options.body));
+    return new Response(null, { status: 200 });
+  };
+  try {
+    await sendWebhook(
+      database,
+      `${previousYear}年${previousMonthNumber}月統計`,
+      "event-month-summary",
+    );
+    assert.ok(
+      replies[0].messages[0].text.includes(
+        `${previousMonth} 支出共 NT$500，共 1 筆`,
+      ),
+    );
+
+    await sendWebhook(
+      database,
+      `${previousYear}年${previousMonthNumber}月支出明細`,
+      "event-month-expenses",
+    );
+    assert.ok(replies[1].messages[0].text.includes(`${previousMonth}-17`));
+    assert.ok(replies[1].messages[0].text.includes("水龍頭修理"));
+    assert.doesNotMatch(replies[1].messages[0].text, /本月午餐/);
+
+    await sendWebhook(
+      database,
+      `${previousYear}年${previousMonthNumber}月圖表`,
+      "event-month-chart",
+    );
+    assert.ok(replies[2].messages[0].altText.includes(previousMonth));
+    assert.match(JSON.stringify(replies[2].messages[0].contents), /生活/);
+    assert.ok(JSON.stringify(replies[2].messages[0].contents).includes("NT$500"));
+
+    await sendWebhook(database, `${monthNumber}月支出明細`, "event-current-month-expenses");
+    assert.ok(replies[3].messages[0].text.includes("本月午餐"));
+    assert.doesNotMatch(replies[3].messages[0].text, /水龍頭修理/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("previous week expenses are handled locally even when Gemini is unavailable", async () => {
+  const database = new FakeDatabase();
+  database.modelStatus = {
+    available: 0,
+    checked_at: new Date(Date.now() - 6 * 60 * 1000)
+      .toISOString()
+      .replace("T", " ")
+      .slice(0, 19),
+  };
+  const today = new Date(`${currentTaipeiDate()}T00:00:00.000Z`);
+  const mondayOffset = (today.getUTCDay() + 6) % 7;
+  const thisWeekMonday = new Date(today);
+  thisWeekMonday.setUTCDate(thisWeekMonday.getUTCDate() - mondayOffset);
+  const previousMonday = new Date(thisWeekMonday);
+  previousMonday.setUTCDate(previousMonday.getUTCDate() - 7);
+  const previousWeekDate = previousMonday.toISOString().slice(0, 10);
+  database.expenses.push({
+    id: 1,
+    user_id: USER_ID,
+    amount: 280,
+    category: "吃喝",
+    description: "上週午餐",
+    occurred_at: `${previousWeekDate}T04:00:00.000Z`,
+  });
+  const replies = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (isGeminiApiUrl(url)) {
+      throw new Error("A local relative-week command must not call Gemini.");
+    }
+    replies.push(JSON.parse(options.body));
+    return new Response(null, { status: 200 });
+  };
+  try {
+    await sendWebhook(database, "上週花費", "event-previous-week-expenses");
+    assert.ok(replies[0].messages[0].text.includes(previousWeekDate));
+    assert.ok(replies[0].messages[0].text.includes("上週午餐"));
+    assert.equal(database.unansweredQuestions.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("bare month details are handled locally even when the model is marked unavailable", async () => {
+  const database = new FakeDatabase();
+  const year = currentTaipeiMonth().slice(0, 4);
+  database.modelStatus = {
+    available: 0,
+    checked_at: new Date(Date.now() - 6 * 60 * 1000)
+      .toISOString()
+      .replace("T", " ")
+      .slice(0, 19),
+  };
+  database.expenses.push({
+    id: 1,
+    user_id: USER_ID,
+    amount: 350,
+    category: "生活",
+    description: "十月水電費",
+    occurred_at: `${year}-10-08T04:00:00.000Z`,
+  });
+  const replies = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (isGeminiApiUrl(url)) {
+      throw new Error("A local month command must not call Gemini.");
+    }
+    replies.push(JSON.parse(options.body));
+    return new Response(null, { status: 200 });
+  };
+  try {
+    await sendWebhook(database, "10月明細", "event-october-short-details");
+    assert.ok(replies[0].messages[0].text.includes(`${year}-10-08`));
+    assert.ok(replies[0].messages[0].text.includes("十月水電費"));
+    assert.equal(database.unansweredQuestions.length, 0);
+
+    await sendWebhook(database, "10月記帳明細", "event-october-account-details");
+    assert.ok(replies[1].messages[0].text.includes(`${year}-10-08`));
+    assert.ok(replies[1].messages[0].text.includes("十月水電費"));
+    assert.equal(database.unansweredQuestions.length, 0);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -940,7 +1591,120 @@ test("authenticated dashboard setup creates and links a LINE Rich Menu", async (
     assert.equal(database.richMenuConfig.rich_menu_id, "richmenu-test");
     assert.equal(database.richMenuConfig.image_uploaded, 1);
     assert.equal(apiCalls.length, 3);
+    const newMenu = JSON.parse(apiCalls[0].options.body);
+    assert.deepEqual(newMenu.size, { width: 2500, height: 843 });
+    assert.deepEqual(
+      newMenu.areas.map((area) => area.action.text),
+      ["本月支出明細", "本月支出長條圖"],
+    );
     assert.ok(apiCalls.at(-1).url.includes(`/user/${USER_ID}/richmenu/richmenu-test`));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("authenticated dashboard setup replaces an existing four-action Rich Menu", async () => {
+  const database = new FakeDatabase();
+  database.richMenuConfig = { rich_menu_id: "richmenu-old", image_uploaded: 1 };
+  const apiCalls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const requestUrl = String(url);
+    apiCalls.push({ url: requestUrl, options });
+    if (requestUrl.endsWith("/richmenu/richmenu-old") && !options.method) {
+      return Response.json({
+        size: { width: 2500, height: 1686 },
+        areas: [
+          { action: { type: "message", text: "快速記帳" } },
+          { action: { type: "message", text: "修改記帳" } },
+          { action: { type: "message", text: "本月支出明細" } },
+          { action: { type: "message", text: "本月支出長條圖" } },
+        ],
+      });
+    }
+    if (requestUrl === "https://api.line.me/v2/bot/richmenu") {
+      return Response.json({ richMenuId: "richmenu-new" });
+    }
+    return new Response(null, { status: 200 });
+  };
+  try {
+    const response = await worker.fetch(
+      new Request("https://worker.test/api/line-rich-menu/setup", {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${btoa("admin:dashboard-password")}`,
+        },
+      }),
+      makeEnv(database),
+      { waitUntil: () => {} },
+    );
+
+    assert.equal(response.status, 200);
+    assert.equal(database.richMenuConfig.rich_menu_id, "richmenu-new");
+    assert.equal(database.richMenuConfig.image_uploaded, 1);
+    assert.ok(
+      apiCalls.some(
+        (call) =>
+          call.options.method === "DELETE" &&
+          call.url.endsWith("/richmenu/richmenu-old"),
+      ),
+    );
+    const createCall = apiCalls.find(
+      (call) => call.url === "https://api.line.me/v2/bot/richmenu",
+    );
+    assert.deepEqual(
+      JSON.parse(createCall.options.body).areas.map((area) => area.action.text),
+      ["本月支出明細", "本月支出長條圖"],
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("authenticated dashboard setup reuses an existing two-action Rich Menu", async () => {
+  const database = new FakeDatabase();
+  database.richMenuConfig = { rich_menu_id: "richmenu-current", image_uploaded: 1 };
+  const apiCalls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const requestUrl = String(url);
+    apiCalls.push({ url: requestUrl, options });
+    if (requestUrl.endsWith("/richmenu/richmenu-current") && !options.method) {
+      return Response.json({
+        size: { width: 2500, height: 843 },
+        areas: [
+          { action: { type: "message", text: "本月支出明細" } },
+          { action: { type: "message", text: "本月支出長條圖" } },
+        ],
+      });
+    }
+    return new Response(null, { status: 200 });
+  };
+  try {
+    const response = await worker.fetch(
+      new Request("https://worker.test/api/line-rich-menu/setup", {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${btoa("admin:dashboard-password")}`,
+        },
+      }),
+      makeEnv(database),
+      { waitUntil: () => {} },
+    );
+
+    assert.equal(response.status, 200);
+    assert.equal(database.richMenuConfig.rich_menu_id, "richmenu-current");
+    assert.equal(
+      apiCalls.some((call) => call.url === "https://api.line.me/v2/bot/richmenu"),
+      false,
+    );
+    assert.equal(
+      apiCalls.some((call) => call.options.method === "DELETE"),
+      false,
+    );
+    assert.ok(
+      apiCalls.at(-1).url.endsWith(`/user/${USER_ID}/richmenu/richmenu-current`),
+    );
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -113,9 +113,75 @@ CREATE TABLE IF NOT EXISTS quick_expense_sessions (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS expense_category_learnings (
+  user_id TEXT NOT NULL,
+  item_key TEXT NOT NULL,
+  category TEXT NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (user_id, item_key)
+);
+
+CREATE TABLE IF NOT EXISTS pending_expense_category_corrections (
+  user_id TEXT PRIMARY KEY,
+  item_key TEXT NOT NULL,
+  category TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pending_expense_category_selections (
+  user_id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS pending_expense_category_requests (
+  user_id TEXT PRIMARY KEY,
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  description TEXT NOT NULL,
+  occurred_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS line_rich_menu_config (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   rich_menu_id TEXT NOT NULL,
   image_uploaded INTEGER NOT NULL DEFAULT 0 CHECK (image_uploaded IN (0, 1)),
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+UPDATE expenses
+SET category = CASE category
+  WHEN '餐飲' THEN '吃喝'
+  WHEN '居家' THEN '生活'
+  WHEN '教育' THEN '學習'
+END
+WHERE category IN ('餐飲', '居家', '教育');
+
+UPDATE pending_expenses
+SET category = CASE category
+  WHEN '餐飲' THEN '吃喝'
+  WHEN '居家' THEN '生活'
+  WHEN '教育' THEN '學習'
+END
+WHERE category IN ('餐飲', '居家', '教育');
+
+UPDATE pending_expense_edits
+SET category = CASE category
+  WHEN '餐飲' THEN '吃喝'
+  WHEN '居家' THEN '生活'
+  WHEN '教育' THEN '學習'
+END
+WHERE category IN ('餐飲', '居家', '教育');
+
+UPDATE expense_undo
+SET category = CASE category
+  WHEN '餐飲' THEN '吃喝'
+  WHEN '居家' THEN '生活'
+  WHEN '教育' THEN '學習'
+END
+WHERE category IN ('餐飲', '居家', '教育');
+
+UPDATE quick_expense_sessions
+SET category = CASE category
+  WHEN '餐飲' THEN '吃喝'
+  WHEN '居家' THEN '生活'
+  WHEN '教育' THEN '學習'
+END
+WHERE category IN ('餐飲', '居家', '教育');

@@ -26,9 +26,21 @@ import type {
   QuickExpenseSession,
 } from "./shared.ts";
 
+/**
+ * 記帳對話的主要協調器：先處理快速輸入與本機指令，再視模型狀態呼叫 Gemini；
+ * 新增、編輯與刪除都先建立待確認狀態，不會因單次自然語言解析直接改動正式資料。
+ */
 export async function handleMessage(text: string, userId: string, env: Env): Promise<LineReply> {
+  // 快速記帳有自己的逐步狀態，優先於一般自然語言解析。
   const quickExpenseReply = await handleQuickExpenseFlow(text, userId, env);
   if (quickExpenseReply !== null) return quickExpenseReply;
+
+  // 已知本機指令不依賴 Gemini，先直接執行以避免模型錯誤阻斷明細查詢等功能。
+  const localReply = await handleLocalCommand(text, userId, env);
+  if (localReply !== null) return localReply;
+
+  const categorySelectionReply = await handlePendingExpenseCategoryText(text, userId, env);
+  if (categorySelectionReply !== null) return categorySelectionReply;
 
   const modelStatus = await env.DB.prepare(
     "SELECT available, checked_at FROM bot_model_status WHERE user_id = ?",
@@ -42,6 +54,7 @@ export async function handleMessage(text: string, userId: string, env: Env): Pro
   const canProbe =
     !modelUnavailable || !Number.isFinite(probeTime) || Date.now() - probeTime >= 5 * 60 * 1000;
 
+  // 模型故障時最多每五分鐘探測一次，其間仍可使用不依賴模型的指令。
   if (modelUnavailable && !canProbe) {
     return runCommandFallback(text, userId, env, false);
   }
@@ -60,11 +73,6 @@ export async function handleMessage(text: string, userId: string, env: Env): Pro
       await setModelAvailability(userId, false, env);
       return runCommandFallback(text, userId, env, false);
     }
-  }
-
-  const localReply = await handleLocalCommand(text, userId, env);
-  if (localReply !== null) {
-    return recoveryNotice ? addNotice(localReply, recoveryNotice) : localReply;
   }
 
   const pendingEditReply = await applyPendingEditAmountFollowUp(text, userId, env);
@@ -90,6 +98,32 @@ export async function handleMessage(text: string, userId: string, env: Env): Pro
       const reply = await savePendingExpense(userId, manualExpense, env);
       return recoveryNotice ? addNotice(reply, recoveryNotice) : reply;
     }
+    const uncategorizedExpense = parseUncategorizedExpenseInput(text);
+    if (uncategorizedExpense) {
+      const learnedCategory = await getLearnedExpenseCategory(
+        userId,
+        uncategorizedExpense.description,
+        env,
+      );
+      if (learnedCategory) {
+        const reply = await savePendingExpense(
+          userId,
+          {
+            ...uncategorizedExpense,
+            category: learnedCategory,
+            occurredAt: new Date(`${taipeiDate()}T12:00:00+08:00`).toISOString(),
+          },
+          env,
+        );
+        return recoveryNotice ? addNotice(reply, recoveryNotice) : reply;
+      }
+      const reply = await requestExpenseCategorySelection(
+        userId,
+        uncategorizedExpense,
+        env,
+      );
+      return recoveryNotice ? addNotice(reply, recoveryNotice) : reply;
+    }
     const editRequest = parseEditTargetRequest(text);
     if (editRequest) {
       const reply = editRequest.criteria
@@ -97,7 +131,22 @@ export async function handleMessage(text: string, userId: string, env: Env): Pro
         : "請說明要編輯哪一筆，例如「編輯上一筆記帳」或「編輯 11/17 公車記帳」。";
       return recoveryNotice ? addNotice(reply, recoveryNotice) : reply;
     }
+    // 僅在本機指令與明確備援格式都無法處理時，才記錄待檢視問題。
     await recordUnansweredQuestion(text, env);
+  }
+
+  if (parsedMessage.intent === "expense") {
+    const learnedCategory = await getLearnedExpenseCategory(
+      userId,
+      parsedMessage.expense.description,
+      env,
+    );
+    if (learnedCategory) {
+      parsedMessage = {
+        ...parsedMessage,
+        expense: { ...parsedMessage.expense, category: learnedCategory },
+      };
+    }
   }
 
   const reply = await handleParsedMessage(parsedMessage, userId, env);
@@ -110,6 +159,7 @@ async function runCommandFallback(
   env: Env,
   justFailed: boolean,
 ): Promise<LineReply> {
+  // Gemini 暫時不可用時保留確認、編輯與查詢等本機功能，只停用自然語言意圖辨識。
   const localReply = await handleLocalCommand(text, userId, env);
   if (localReply !== null) {
     return justFailed
@@ -149,6 +199,7 @@ async function handleQuickExpenseFlow(
   userId: string,
   env: Env,
 ): Promise<LineReply | null> {
+  // 每個步驟只接受該步驟所需資料；狀態寫入 D1，讓多次 webhook 間可延續流程。
   let session = await getActiveQuickExpenseSession(userId, env);
 
   if (text === "快速記帳") {
@@ -248,6 +299,7 @@ export async function handleQuickExpenseDatePostback(
   userId: string,
   env: Env,
 ): Promise<LineReply | null> {
+  // 日期選擇器的 postback 只有在有效的日期步驟狀態存在時才可完成記帳草稿。
   const session = await getActiveQuickExpenseSession(userId, env);
   if (!session || session.step !== "date") {
     return "快速記帳已逾時，請重新點選功能選單。";
@@ -328,6 +380,7 @@ async function getActiveQuickExpenseSession(
 ): Promise<QuickExpenseSession | null> {
   const session = await getQuickExpenseSession(userId, env);
   if (!session) return null;
+  // SQLite datetime('now') 以 UTC 儲存；轉成可解析格式後比對 15 分鐘有效期限。
   const age = Date.now() - Date.parse(`${session.updated_at.replace(" ", "T")}Z`);
   if (Number.isFinite(age) && age <= QUICK_EXPENSE_SESSION_TTL_MS) return session;
   await deleteQuickExpenseSession(userId, env);
@@ -362,7 +415,7 @@ async function deleteQuickExpenseSession(userId: string, env: Env): Promise<void
 
 export async function recordUnansweredQuestion(question: string, env: Env): Promise<void> {
   const month = taipeiDate().slice(0, 7);
-  // 只有明確確認才會新增正式記帳，並在同一批次清除草稿避免重複確認。
+  // 新增未處理問題時一併清除前月份資料，避免舊內容無限累積。
   await env.DB.batch([
     env.DB.prepare(
       `DELETE FROM unanswered_questions
@@ -417,11 +470,69 @@ async function handleLocalCommand(
   userId: string,
   env: Env,
 ): Promise<LineReply | null> {
+  // 本機指令不依賴 Gemini；回傳 null 表示文字不是已知指令，交由後續流程處理。
   const command = text.toLowerCase();
+  if (["嗨", "嗨嗨", "哈囉", "你好", "您好", "hello", "hi", "早安", "午安", "晚安"].includes(command)) {
+    return quickReplyMessage(
+      "你好！可以直接描述支出，或使用下方選單查詢本月明細與圖表；輸入「說明」可查看其他指令。",
+      FUNCTION_MENU_ACTIONS,
+    );
+  }
+  if (["修理", "維修", "修繕"].includes(text.trim())) {
+    return "你是要記錄修理支出，還是查詢修理紀錄？記帳請補充品項與金額，例如「修理水龍頭 500 元」。";
+  }
+  if (
+    /^(?:請|幫我)?\s*(?:刪除|刪掉|清除|移除)\s*(?:所有|全部)(?:的)?\s*(?:記帳|紀錄|記錄|支出|帳目)(?:資料)?$/u.test(
+      text.trim(),
+    )
+  ) {
+    return "為避免大量誤刪，目前不支援一次刪除所有記帳。請指定單筆記錄刪除，並在確認預覽後才會移除。";
+  }
+  const relativeWeekCommand = parseRelativeWeekCommand(text);
+  if (relativeWeekCommand) {
+    if (relativeWeekCommand.intent === "summary") {
+      return getDateRangeSummary(
+        userId,
+        relativeWeekCommand.startDate,
+        relativeWeekCommand.endDate,
+        env,
+      );
+    }
+    return getExpenseSearchPage(
+      userId,
+      relativeWeekCommand.startDate,
+      relativeWeekCommand.endDate,
+      null,
+      0,
+      env,
+    );
+  }
+  const monthCommand = parseMonthCommand(text);
+  if (monthCommand) {
+    if (monthCommand.intent === "clarify") {
+      return "請補充月份要查詢的內容，例如「10月統計」、「10月支出明細」或「10月圖表」。";
+    }
+    if (monthCommand.intent === "summary") {
+      return getMonthlySummary(userId, monthCommand.month, env);
+    }
+    if (monthCommand.intent === "details") {
+      return getExpenseSearchPage(
+        userId,
+        monthCommand.startDate,
+        monthCommand.endDate,
+        null,
+        0,
+        env,
+      );
+    }
+    return getCategoryChartReply(userId, env, monthCommand.month);
+  }
   if (["選單", "功能選單", "menu"].includes(command)) {
     return quickReplyMessage("請選擇功能：", FUNCTION_MENU_ACTIONS);
   }
   if (text === "指令格式") return getManualCommandHelp();
+  if (text === "更改類別") return showPendingExpenseCategories(userId, env);
+  if (text === "返回記帳確認") return showPendingExpenseConfirmation(userId, env);
   if (["說明", "help", "幫助"].includes(command)) {
     return quickReplyMessage(
       [
@@ -430,7 +541,7 @@ async function handleLocalCommand(
         "✏️ 編輯：說「修改記帳」開始，或說「把昨天午餐改成 150 元」。",
         "🗑️ 刪除：說「刪除昨天午餐」，確認後可在 5 分鐘內按復原。",
         "💰 預算：說「本月預算 15000」設定或查詢。",
-        "⚡ 輸入「功能選單」或點聊天室選單，可快速記帳、修改、看明細及圖表。",
+        "⚡ 功能選單可查看本月明細與圖表；輸入「快速記帳」或「修改記帳」仍可啟動相應流程。",
         "🧾 模型無法使用時，輸入「指令格式」查看備用記帳格式。",
       ].join("\n"),
       FUNCTION_MENU_ACTIONS,
@@ -461,6 +572,9 @@ async function handleLocalCommand(
   if (["取消", "不要"].includes(text)) {
     await env.DB.batch([
       env.DB.prepare("DELETE FROM pending_expenses WHERE user_id = ?").bind(userId),
+      env.DB.prepare("DELETE FROM pending_expense_category_corrections WHERE user_id = ?").bind(userId),
+      env.DB.prepare("DELETE FROM pending_expense_category_selections WHERE user_id = ?").bind(userId),
+      env.DB.prepare("DELETE FROM pending_expense_category_requests WHERE user_id = ?").bind(userId),
       env.DB.prepare("DELETE FROM pending_expense_edits WHERE user_id = ?").bind(userId),
       env.DB.prepare("DELETE FROM pending_expense_edit_targets WHERE user_id = ?").bind(userId),
     ]);
@@ -506,11 +620,110 @@ async function handleLocalCommand(
   return null;
 }
 
+type MonthCommand =
+  | {
+      intent: "summary" | "details" | "chart";
+      month: string;
+      startDate: string;
+      endDate: string;
+    }
+  | { intent: "clarify" };
+
+type RelativeWeekCommand =
+  | { intent: "summary" | "details"; startDate: string; endDate: string };
+
+function parseRelativeWeekCommand(text: string): RelativeWeekCommand | null {
+  const normalized = text
+    .trim()
+    .replace(/[０-９]/gu, (digit) => String.fromCharCode(digit.charCodeAt(0) - 0xfee0))
+    .replace(/\s+/gu, "")
+    .replace(/^(?:請幫我查|幫我查|請查詢|查詢|請查|查)/u, "");
+  const match = /^(上週|上周|本週|本周)(.*)$/u.exec(normalized);
+  if (!match) return null;
+
+  const request = match[2];
+  const today = taipeiDate();
+  const todayDate = new Date(`${today}T00:00:00.000Z`);
+  const mondayOffset = (todayDate.getUTCDay() + 6) % 7;
+  const thisWeekMonday = shiftDate(today, -mondayOffset);
+  const startDate = match[1].startsWith("上")
+    ? shiftDate(thisWeekMonday, -7)
+    : thisWeekMonday;
+  const endDate = shiftDate(startDate, 6);
+
+  if (/(?:統計|總計|合計|總額|支出共多少|花了多少|花多少|花費多少)/u.test(request)) {
+    return { intent: "summary", startDate, endDate };
+  }
+  if (
+    request.length === 0 ||
+    /(?:明細|列表|清單|紀錄|記錄|支出|花費|消費)/u.test(request)
+  ) {
+    return { intent: "details", startDate, endDate };
+  }
+  return null;
+}
+
+function shiftDate(date: string, days: number): string {
+  const value = new Date(`${date}T00:00:00.000Z`);
+  value.setUTCDate(value.getUTCDate() + days);
+  return value.toISOString().slice(0, 10);
+}
+
+function parseMonthCommand(text: string): MonthCommand | null {
+  const normalized = text
+    .trim()
+    .replace(/[０-９]/gu, (digit) => String.fromCharCode(digit.charCodeAt(0) - 0xfee0))
+    .replace(/\s+/gu, "");
+  const chineseMonths: Record<string, string> = {
+    一: "1",
+    二: "2",
+    三: "3",
+    四: "4",
+    五: "5",
+    六: "6",
+    七: "7",
+    八: "8",
+    九: "9",
+    十: "10",
+    十一: "11",
+    十二: "12",
+  };
+  let monthText = normalized
+    .replace(/^(?:請幫我查|幫我查|請查詢|查詢|請查|查)/u, "");
+  const match = /^(?:(\d{4})年)?(1[0-2]|0?[1-9]|十[一二]|[一二三四五六七八九十])月(?:份)?(.*)$/u.exec(
+    monthText,
+  );
+  if (!match) return null;
+
+  const year = Number(match[1] ?? taipeiDate().slice(0, 4));
+  const monthNumber = Number(chineseMonths[match[2]] ?? match[2]);
+  if (year < 1000 || year > 9999 || monthNumber < 1 || monthNumber > 12) {
+    return { intent: "clarify" };
+  }
+
+  const month = `${year}-${String(monthNumber).padStart(2, "0")}`;
+  const startDate = `${month}-01`;
+  const lastDay = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate();
+  const endDate = `${month}-${String(lastDay).padStart(2, "0")}`;
+  const request = match[3].replace(/\s+/gu, "");
+
+  if (/(?:圖表|長條圖|類別圖)/u.test(request)) {
+    return { intent: "chart", month, startDate, endDate };
+  }
+  if (/(?:明細|列表|清單|紀錄|記錄)/u.test(request)) {
+    return { intent: "details", month, startDate, endDate };
+  }
+  if (/(?:統計|總計|合計|總額|支出|消費|花費|花了多少)/u.test(request)) {
+    return { intent: "summary", month, startDate, endDate };
+  }
+  return { intent: "clarify" };
+}
+
 function getManualCommandHelp(): string {
   return [
     "指令記帳格式：",
     "指令記帳 金額 類型 品項 [YYYY-MM-DD]",
-    "例：指令記帳 120 餐飲 午餐",
+    "例：指令記帳 120 吃喝 午餐",
     "例：指令記帳 45 交通 公車 2026-11-16",
     `類型：${CATEGORIES.join("、")}。日期可省略，預設今天。`,
     "送出後按「確認記帳」才會保存；按「取消」不會記帳。",
@@ -518,6 +731,7 @@ function getManualCommandHelp(): string {
 }
 
 function parseManualExpenseCommand(text: string): Expense | null {
+  // 以共用格式解析備援指令，並在建立草稿前再次驗證金額、品項與日期。
   const match = MANUAL_EXPENSE_PATTERN.exec(text);
   if (!match) return null;
   const amount = Number(match[1]);
@@ -541,6 +755,58 @@ function parseManualExpenseCommand(text: string): Expense | null {
   };
 }
 
+function parseUncategorizedExpenseInput(
+  text: string,
+): { amount: number; description: string } | null {
+  const amountPattern = "(\\d{1,3}(?:,\\d{3})+|\\d{1,9})";
+  const suffixWithSpace = new RegExp(
+    `^(.+?)\\s+(?:(?:NT\\s*\\$)|NT|＄|\\$)?\\s*${amountPattern}\\s*(?:元|塊)?$`,
+    "u",
+  );
+  const suffixWithCurrency = new RegExp(
+    `^(.+?)(?:NT\\s*\\$|NT|＄|\\$)\\s*${amountPattern}\\s*(?:元|塊)?$`,
+    "u",
+  );
+  const suffixWithoutSpace = new RegExp(
+    `^(.+?\\D)${amountPattern}(?:元|塊)?$`,
+    "u",
+  );
+  const prefix = new RegExp(
+    `^(?:(?:NT\\s*\\$)|NT|＄|\\$)?\\s*${amountPattern}\\s*(?:元|塊)?\\s*(.+)$`,
+    "u",
+  );
+
+  let amountText: string | undefined;
+  let description: string | undefined;
+  const suffixMatch =
+    suffixWithSpace.exec(text.trim()) ??
+    suffixWithCurrency.exec(text.trim()) ??
+    suffixWithoutSpace.exec(text.trim());
+  if (suffixMatch) {
+    description = suffixMatch[1];
+    amountText = suffixMatch[2];
+  } else {
+    const prefixMatch = prefix.exec(text.trim());
+    if (prefixMatch) {
+      amountText = prefixMatch[1];
+      description = prefixMatch[2];
+    }
+  }
+
+  const amount = Number(amountText?.replace(/,/gu, ""));
+  const normalizedDescription = description?.trim();
+  if (
+    !Number.isSafeInteger(amount) ||
+    amount < 1 ||
+    amount > MAX_AMOUNT ||
+    !normalizedDescription ||
+    normalizedDescription.length > 100
+  ) {
+    return null;
+  }
+  return { amount, description: normalizedDescription };
+}
+
 function parseQuickExpenseInput(text: string): Expense | null {
   const value = text.startsWith("快速記帳 ") ? text.slice("快速記帳 ".length) : text;
   if (!/^\d{1,9}\s/u.test(value)) return null;
@@ -552,25 +818,252 @@ async function savePendingExpense(
   expense: Expense,
   env: Env,
 ): Promise<LineReply> {
-  await env.DB.prepare(
-    `INSERT INTO pending_expenses (user_id, amount, category, description, occurred_at)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(user_id) DO UPDATE SET
-       amount = excluded.amount,
-       category = excluded.category,
-       description = excluded.description,
-       occurred_at = excluded.occurred_at`,
-  )
-    .bind(userId, expense.amount, expense.category, expense.description, expense.occurredAt)
-    .run();
+  // 每位使用者只保留一筆待確認草稿；正式 expenses 表要等確認指令才會新增。
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM pending_expense_category_corrections WHERE user_id = ?")
+      .bind(userId),
+    env.DB.prepare("DELETE FROM pending_expense_category_selections WHERE user_id = ?")
+      .bind(userId),
+    env.DB.prepare("DELETE FROM pending_expense_category_requests WHERE user_id = ?")
+      .bind(userId),
+    env.DB.prepare(
+      `INSERT INTO pending_expenses (user_id, amount, category, description, occurred_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         amount = excluded.amount,
+         category = excluded.category,
+         description = excluded.description,
+         occurred_at = excluded.occurred_at`,
+    ).bind(userId, expense.amount, expense.category, expense.description, expense.occurredAt),
+  ]);
 
+  return pendingExpenseConfirmationReply(expense);
+}
+
+function pendingExpenseConfirmationReply(
+  expense: Pick<Expense, "amount" | "category" | "description" | "occurredAt">,
+): LineReply {
   return quickReplyMessage(
     `請確認這筆記帳：\n${expense.occurredAt.slice(0, 10)}｜${expense.category}｜${expense.description}｜NT$${expense.amount}`,
     [
       { label: "確認記帳", text: "確認" },
       { label: "取消", text: "取消" },
+      { label: "更改類別", text: "更改類別" },
     ],
   );
+}
+
+async function requestExpenseCategorySelection(
+  userId: string,
+  expense: { amount: number; description: string },
+  env: Env,
+): Promise<LineReply> {
+  const occurredAt = new Date(`${taipeiDate()}T12:00:00+08:00`).toISOString();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM pending_expenses WHERE user_id = ?").bind(userId),
+    env.DB.prepare("DELETE FROM pending_expense_category_corrections WHERE user_id = ?")
+      .bind(userId),
+    env.DB.prepare(
+      `INSERT INTO pending_expense_category_requests
+        (user_id, amount, description, occurred_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         amount = excluded.amount,
+         description = excluded.description,
+         occurred_at = excluded.occurred_at`,
+    ).bind(userId, expense.amount, expense.description, occurredAt),
+    env.DB.prepare(
+      `INSERT INTO pending_expense_category_selections (user_id, created_at)
+       VALUES (?, datetime('now'))
+       ON CONFLICT(user_id) DO UPDATE SET created_at = excluded.created_at`,
+    ).bind(userId),
+  ]);
+  return expenseCategorySelectionPrompt();
+}
+
+function expenseCategorySelectionPrompt(): LineReply {
+  return quickReplyMessage(
+    "無法可靠判斷這筆記帳的類別，於下方選項選擇類別：",
+    [
+      ...CATEGORIES.map((category) => ({ label: category, text: category })),
+      { label: "取消", text: "取消" },
+    ],
+  );
+}
+
+async function showPendingExpenseConfirmation(
+  userId: string,
+  env: Env,
+): Promise<LineReply> {
+  await env.DB.prepare("DELETE FROM pending_expense_category_selections WHERE user_id = ?")
+    .bind(userId)
+    .run();
+  const pending = await getPendingExpense(userId, env);
+  return pending
+    ? pendingExpenseConfirmationReply({
+        ...pending,
+        occurredAt: pending.occurred_at,
+      })
+    : "目前沒有待確認的記帳。";
+}
+
+async function showPendingExpenseCategories(
+  userId: string,
+  env: Env,
+): Promise<LineReply> {
+  const pending = await getPendingExpense(userId, env);
+  if (!pending) return "目前沒有待確認的記帳。";
+  await env.DB.prepare(
+    `INSERT INTO pending_expense_category_selections (user_id, created_at)
+     VALUES (?, datetime('now'))
+     ON CONFLICT(user_id) DO UPDATE SET created_at = excluded.created_at`,
+  )
+    .bind(userId)
+    .run();
+  return quickReplyMessage(
+    `「${pending.description}」目前分類是${pending.category}。請回覆要更改的分類：${CATEGORIES.join("、")}。`,
+    [
+      ...CATEGORIES.map((category) => ({
+        label: category,
+        text: category,
+      })),
+      { label: "返回預覽", text: "返回記帳確認" },
+      { label: "取消記帳", text: "取消" },
+    ],
+  );
+}
+
+async function setPendingExpenseCategory(
+  categoryText: string,
+  userId: string,
+  env: Env,
+): Promise<LineReply> {
+  const category = CATEGORIES.find((candidate) => candidate === categoryText);
+  if (!category) return "無效的類別，請重新按「更改類別」選擇。";
+  const categoryRequest = await env.DB.prepare(
+    `SELECT amount, description, occurred_at
+     FROM pending_expense_category_requests WHERE user_id = ?`,
+  )
+    .bind(userId)
+    .first<{ amount: number; description: string; occurred_at: string }>();
+  if (categoryRequest) {
+    const itemKey = normalizeExpenseItem(categoryRequest.description);
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO pending_expenses (user_id, amount, category, description, occurred_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           amount = excluded.amount,
+           category = excluded.category,
+           description = excluded.description,
+           occurred_at = excluded.occurred_at`,
+      ).bind(
+        userId,
+        categoryRequest.amount,
+        category,
+        categoryRequest.description,
+        categoryRequest.occurred_at,
+      ),
+      env.DB.prepare(
+        `INSERT INTO pending_expense_category_corrections (user_id, item_key, category)
+         VALUES (?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           item_key = excluded.item_key,
+           category = excluded.category`,
+      ).bind(userId, itemKey, category),
+      env.DB.prepare("DELETE FROM pending_expense_category_requests WHERE user_id = ?")
+        .bind(userId),
+      env.DB.prepare("DELETE FROM pending_expense_category_selections WHERE user_id = ?")
+        .bind(userId),
+    ]);
+    return pendingExpenseConfirmationReply({
+      amount: categoryRequest.amount,
+      category,
+      description: categoryRequest.description,
+      occurredAt: categoryRequest.occurred_at,
+    });
+  }
+  const pending = await getPendingExpense(userId, env);
+  if (!pending) return "目前沒有待確認的記帳。";
+
+  const itemKey = normalizeExpenseItem(pending.description);
+  await env.DB.batch([
+    env.DB.prepare("UPDATE pending_expenses SET category = ? WHERE user_id = ?")
+      .bind(category, userId),
+    env.DB.prepare("DELETE FROM pending_expense_category_selections WHERE user_id = ?")
+      .bind(userId),
+    env.DB.prepare(
+      `INSERT INTO pending_expense_category_corrections (user_id, item_key, category)
+       VALUES (?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         item_key = excluded.item_key,
+         category = excluded.category`,
+    ).bind(userId, itemKey, category),
+  ]);
+  return pendingExpenseConfirmationReply({
+    amount: pending.amount,
+    category,
+    description: pending.description,
+    occurredAt: pending.occurred_at,
+  });
+}
+
+async function handlePendingExpenseCategoryText(
+  text: string,
+  userId: string,
+  env: Env,
+): Promise<LineReply | null> {
+  const selection = await env.DB.prepare(
+    `SELECT user_id FROM pending_expense_category_selections
+     WHERE user_id = ?`,
+  )
+    .bind(userId)
+    .first<{ user_id: string }>();
+  if (!selection) return null;
+  const category = CATEGORIES.find((candidate) => candidate === text);
+  if (category) return setPendingExpenseCategory(category, userId, env);
+  const categoryRequest = await env.DB.prepare(
+    `SELECT user_id FROM pending_expense_category_requests
+     WHERE user_id = ?`,
+  )
+    .bind(userId)
+    .first<{ user_id: string }>();
+  return categoryRequest ? expenseCategorySelectionPrompt() : showPendingExpenseCategories(userId, env);
+}
+
+async function getPendingExpense(
+  userId: string,
+  env: Env,
+): Promise<{
+  amount: number;
+  category: string;
+  description: string;
+  occurred_at: string;
+} | null> {
+  return env.DB.prepare(
+    `SELECT amount, category, description, occurred_at
+     FROM pending_expenses WHERE user_id = ?`,
+  )
+    .bind(userId)
+    .first();
+}
+
+function normalizeExpenseItem(description: string): string {
+  return description.trim().replace(/\s+/gu, " ").toLowerCase();
+}
+
+async function getLearnedExpenseCategory(
+  userId: string,
+  description: string,
+  env: Env,
+): Promise<(typeof CATEGORIES)[number] | null> {
+  const learned = await env.DB.prepare(
+    `SELECT category FROM expense_category_learnings
+     WHERE user_id = ? AND item_key = ?`,
+  )
+    .bind(userId, normalizeExpenseItem(description))
+    .first<{ category: string }>();
+  return CATEGORIES.find((category) => category === learned?.category) ?? null;
 }
 
 async function handleParsedMessage(
@@ -578,6 +1071,7 @@ async function handleParsedMessage(
   userId: string,
   env: Env,
 ): Promise<LineReply> {
+  // 將已驗證的意圖映射到具體操作；模型解析層不直接執行資料庫變更。
   if (parsedMessage.intent === "recent_expenses") return listRecentExpenses(userId, env);
   if (parsedMessage.intent === "monthly_total") return getMonthlyTotal(userId, env);
   if (parsedMessage.intent === "monthly_list") return getMonthlyExpensesPage(userId, 0, env);
@@ -606,7 +1100,7 @@ async function handleParsedMessage(
     return handleLocalCommand("說明", userId, env).then((reply) => reply ?? "");
   }
   if (parsedMessage.intent === "unknown") {
-    return "我無法判斷這筆訊息。可試「午餐 120」或輸入「說明」。";
+    return `我無法可靠判斷這筆訊息的類別，尚未建立記帳。請補充品項，或用「指令記帳 金額 類別 品項」指定類別。可選：${CATEGORIES.join("、")}。`;
   }
   return savePendingExpense(userId, parsedMessage.expense, env);
 }
@@ -616,6 +1110,7 @@ async function findExpenseMatches(
   criteria: ExpenseDeletionCriteria,
   env: Env,
 ): Promise<ExpenseMatch[]> {
+  // 不允許空條件查找，以免無意間操作任意紀錄；所有 SQL 都限制在目前 userId。
   if (
     !criteria.latest &&
     !criteria.description &&
@@ -670,6 +1165,7 @@ async function requestExpenseDeletion(
   criteria: ExpenseDeletionCriteria,
   env: Env,
 ): Promise<LineReply> {
+  // 多筆符合時要求補充條件，唯一命中時先保存待刪除項目並等待使用者確認。
   const results = await findExpenseMatches(userId, criteria, env);
   if (results.length === 0) {
     return "找不到符合條件的記帳，請補充品項、日期或金額再試一次。";
@@ -704,6 +1200,7 @@ async function requestExpenseEdit(
   changes: ExpenseEditChanges | undefined,
   env: Env,
 ): Promise<LineReply> {
+  // 新的編輯請求會先清掉舊草稿，避免使用者確認到過期或不同筆的修改內容。
   await env.DB.batch([
     env.DB.prepare("DELETE FROM pending_expense_edits WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM pending_expense_edit_targets WHERE user_id = ?").bind(userId),
@@ -750,6 +1247,7 @@ async function stageExpenseEdit(
   changes: ExpenseEditChanges,
   env: Env,
 ): Promise<LineReply> {
+  // 未提供欄位沿用原值；預覽確認前只寫入 pending 表，不動正式記帳。
   const next = {
     amount: changes.amount ?? expense.amount,
     category: changes.category ?? expense.category,
@@ -817,6 +1315,7 @@ async function applyPendingEditAmountFollowUp(
 }
 
 function parseEditAmountFollowUp(text: string): number | null {
+  // 僅接受短文字中的純整數金額與常見前後綴；長度、逗號分組與數值安全性都要驗證。
   let value = text.trim();
   if (!value || value.length > 100) return null;
 
@@ -867,6 +1366,7 @@ function parseEditAmountFollowUp(text: string): number | null {
 }
 
 function containsAmountMention(text: string): boolean {
+  // 編輯目標描述若已包含「數字＋元／塊」，視為已提出修改值，不當作定位條件。
   for (let index = 0; index < text.length; index += 1) {
     if (text[index] < "0" || text[index] > "9") continue;
     let cursor = index;
@@ -883,6 +1383,7 @@ function containsAmountMention(text: string): boolean {
 function parseEditTargetRequest(
   text: string,
 ): { criteria: ExpenseDeletionCriteria | null } | null {
+  // 從明確的編輯指令抽取日期、類別與品項；拒絕把修改金額誤當成目標描述。
   let value = text.trim();
   if (!value || value.length > 200) return null;
   for (const prefix of ["請", "幫我", "可以"]) {
@@ -945,6 +1446,7 @@ function parseEditTargetRequest(
 }
 
 async function confirmPendingExpenseEdit(userId: string, env: Env): Promise<LineReply> {
+  // UPDATE 仍以 user_id 限定資料範圍，並在同一批次刪除草稿避免重複套用。
   const pending = await env.DB.prepare(
     `SELECT expense_id, amount, category, description, occurred_at
      FROM pending_expense_edits WHERE user_id = ?`,
@@ -990,6 +1492,7 @@ async function cancelPendingExpenseEdit(userId: string, env: Env): Promise<strin
 }
 
 async function confirmPendingExpense(userId: string, env: Env): Promise<LineReply> {
+  // 正式新增與清除待確認草稿放在同一 D1 batch，避免只完成其中一個步驟。
   const pending = await env.DB.prepare(
     `SELECT amount, category, description, occurred_at
      FROM pending_expenses WHERE user_id = ?`,
@@ -1001,13 +1504,40 @@ async function confirmPendingExpense(userId: string, env: Env): Promise<LineRepl
     return "目前沒有待確認的記帳。";
   }
 
-  await env.DB.batch([
+  const correction = await env.DB.prepare(
+    `SELECT item_key, category FROM pending_expense_category_corrections
+     WHERE user_id = ?`,
+  )
+    .bind(userId)
+    .first<{ item_key: string; category: string }>();
+  const shouldLearnCorrection =
+    correction?.item_key === normalizeExpenseItem(pending.description) &&
+    correction.category === pending.category;
+  const statements = [
     env.DB.prepare(
       `INSERT INTO expenses (user_id, amount, category, description, occurred_at)
        VALUES (?, ?, ?, ?, ?)`,
     ).bind(userId, pending.amount, pending.category, pending.description, pending.occurred_at),
     env.DB.prepare("DELETE FROM pending_expenses WHERE user_id = ?").bind(userId),
-  ]);
+    ...(shouldLearnCorrection
+      ? [
+          env.DB.prepare(
+            `INSERT INTO expense_category_learnings (user_id, item_key, category, updated_at)
+             VALUES (?, ?, ?, datetime('now'))
+             ON CONFLICT(user_id, item_key) DO UPDATE SET
+               category = excluded.category,
+               updated_at = excluded.updated_at`,
+          ).bind(userId, correction.item_key, correction.category),
+        ]
+      : []),
+    env.DB.prepare("DELETE FROM pending_expense_category_corrections WHERE user_id = ?")
+      .bind(userId),
+    env.DB.prepare("DELETE FROM pending_expense_category_selections WHERE user_id = ?")
+      .bind(userId),
+    env.DB.prepare("DELETE FROM pending_expense_category_requests WHERE user_id = ?")
+      .bind(userId),
+  ];
+  await env.DB.batch(statements);
   const alerts = await getBudgetAlerts(userId, pending.occurred_at.slice(0, 7), env);
   return [
     `已記帳：${pending.description} NT$${pending.amount}（${pending.category}）。`,
@@ -1016,6 +1546,7 @@ async function confirmPendingExpense(userId: string, env: Env): Promise<LineRepl
 }
 
 async function confirmPendingExpenseDeletion(userId: string, env: Env): Promise<LineReply> {
+  // 刪除前先把原資料複製至五分鐘復原表，再以使用者與目標 ID 限定刪除範圍。
   const pending = await env.DB.prepare(
     `SELECT expenses.id, expenses.amount, expenses.category, expenses.description,
             expenses.occurred_at
@@ -1091,6 +1622,22 @@ async function listRecentExpenses(userId: string, env: Env): Promise<string> {
     .join("\n");
 }
 
+async function getDateRangeSummary(
+  userId: string,
+  from: string,
+  to: string,
+  env: Env,
+): Promise<string> {
+  const result = await env.DB.prepare(
+    `SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
+     FROM expenses
+     WHERE user_id = ? AND substr(occurred_at, 1, 10) BETWEEN ? AND ?`,
+  )
+    .bind(userId, from, to)
+    .first<{ total: number; count: number }>();
+  return `${from} 至 ${to} 支出共 NT$${result?.total ?? 0}，共 ${result?.count ?? 0} 筆。`;
+}
+
 async function getExpenseSearchPage(
   userId: string,
   from: string,
@@ -1099,6 +1646,7 @@ async function getExpenseSearchPage(
   requestedPage: number,
   env: Env,
 ): Promise<LineReply> {
+  // 日期區間與頁碼先驗證並限制範圍，再保存查詢狀態供上一頁／下一頁延續。
   if (!isDate(from) || !isDate(to) || from > to) {
     return "日期區間無效，請使用 YYYY-MM-DD，例如「查詢 2026-10-01 至 2026-10-31」。";
   }
@@ -1151,6 +1699,7 @@ async function getMonthlyExpensesPage(
   requestedPage: number,
   env: Env,
 ): Promise<LineReply> {
+  // Flex 列表固定每頁五筆，另外顯示本月合計與筆數；查詢頁碼存入使用者專屬狀態。
   const month = taipeiDate().slice(0, 7);
   const summary = await env.DB.prepare(
     `SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
@@ -1377,6 +1926,7 @@ async function getBudgetAlerts(userId: string, month: string, env: Env): Promise
   if (budget === null) return [];
   const total = expenses?.total ?? 0;
   const alerts: string[] = [];
+  // 透過條件式 UPDATE 搭配 alert flag，確保 80% 與 100% 門檻各只提醒一次。
   if (total * 100 >= budget * 80) {
     const result = await env.DB.prepare(
       `UPDATE monthly_budgets SET alert_80_sent = 1
@@ -1398,13 +1948,17 @@ async function getBudgetAlerts(userId: string, month: string, env: Env): Promise
   return alerts;
 }
 
-async function getCategoryChartReply(userId: string, env: Env): Promise<LineReply> {
-  const month = taipeiDate().slice(0, 7);
+async function getCategoryChartReply(
+  userId: string,
+  env: Env,
+  month: string = taipeiDate().slice(0, 7),
+): Promise<LineReply> {
   const categories = await getMonthlyCategoryAmounts(userId, month, env);
   const total = categories.reduce((sum, item) => sum + item.amount, 0);
   const maximum = Math.max(...categories.map((item) => item.amount), 1);
   const amountFormatter = REPORT_NUMBER_FORMATTER;
   const rows: LineFlexComponent[] = categories.flatMap((item, index) => {
+    // 長條寬度以最高支出類別為 100%；零支出仍保留類別列供完整比較。
     const filled = item.amount === 0 ? 0 : Math.max(1, Math.round((item.amount / maximum) * 100));
     const remaining = Math.max(1, 100 - filled);
     return [
@@ -1474,6 +2028,10 @@ async function getCategoryChartReply(userId: string, env: Env): Promise<LineRepl
 
 async function getMonthlyTotal(userId: string, env: Env): Promise<string> {
   const month = taipeiDate().slice(0, 7);
+  return getMonthlySummary(userId, month, env);
+}
+
+async function getMonthlySummary(userId: string, month: string, env: Env): Promise<string> {
   const result = await env.DB.prepare(
     `SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
      FROM expenses WHERE user_id = ? AND substr(occurred_at, 1, 7) = ?`,
@@ -1489,6 +2047,7 @@ export async function getMonthlyCategoryAmounts(
   month: string,
   env: Env,
 ): Promise<{ category: string; amount: number }[]> {
+  // 查詢結果只包含有支出的類別；依固定類別清單補上 0，讓圖表順序穩定。
   const { results } = await env.DB.prepare(
     `SELECT category, SUM(amount) AS total
      FROM expenses WHERE user_id = ? AND substr(occurred_at, 1, 7) = ?
@@ -1501,6 +2060,7 @@ export async function getMonthlyCategoryAmounts(
 }
 
 export async function restoreExpense(userId: string, env: Env): Promise<boolean> {
+  // 復原只接受五分鐘內、同一使用者的最新刪除快照，並以 batch 同時還原與清除快照。
   const pending = await env.DB.prepare(
     `SELECT expense_id, amount, category, description, occurred_at
      FROM expense_undo

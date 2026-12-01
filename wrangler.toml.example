@@ -7,6 +7,13 @@ directory = ".\\public"
 binding = "ASSETS"
 run_worker_first = true
 
+[vars]
+AI_GATEWAY_ID = "default"
+AI_GATEWAY_URL = "https://gateway.ai.cloudflare.com/v1/e4b0ef5cca27049d5d815eb165af0193/default/google-ai-studio"
+
+[ai]
+binding = "AI"
+
 [[d1_databases]]
 binding = "DB"
 database_name = "line-ai-ledger"

@@ -224,15 +224,15 @@
           <p id="monthly-budget" class="card-value">—</p>
         </article>
         <article class="card">
-          <p class="card-label">Gemini 成功請求（本月）</p>
+          <p class="card-label">AI 成功請求（本月）</p>
           <p id="gemini-requests" class="card-value">—</p>
         </article>
         <article class="card">
-          <p class="card-label">Gemini tokens（本月）</p>
+          <p class="card-label">AI tokens（本月）</p>
           <p id="gemini-tokens" class="card-value">—</p>
         </article>
         <article class="card">
-          <p class="card-label">未能處理的使用者訊息（本月）</p>
+          <p class="card-label">未能處理的使用者訊息</p>
           <p id="unanswered-count" class="card-value">—</p>
         </article>
       </section>
@@ -241,17 +241,17 @@
         <div id="category-chart" class="bar-chart" role="img" aria-label="本月各類別支出長條圖"></div>
       </section>
       <section class="panel">
-        <h2>Gemini API 用量</h2>
+        <h2>AI API 用量</h2>
         <p id="token-breakdown">輸入 — tokens · 輸出 — tokens</p>
         <p class="note">此處統計本機器人成功請求的 API 用量，不代表 Google 帳戶剩餘免費額度。</p>
       </section>
       <section class="panel">
-        <h2>未能處理的使用者訊息（本月）</h2>
+        <h2>未能處理的使用者訊息</h2>
         <p id="unanswered-summary" class="muted">載入中…</p>
         <p class="note">
           問題文字與時間儲存在 Cloudflare D1 的 <code>unanswered_questions</code> 資料表；
           包含模型無法理解及系統回覆「目前無法處理這則訊息」的狀況。
-          表格顯示最新 20 筆；下方可匯出本月全部資料。
+          表格顯示目前保存的最新 20 筆；可逐筆刪除，或匯出本月全部資料。
         </p>
         <div class="expense-filters">
           <button id="export-unanswered-csv" type="button">匯出 CSV</button>
@@ -259,11 +259,11 @@
         </div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>時間</th><th>使用者問題</th></tr></thead>
+            <thead><tr><th>時間</th><th>使用者問題</th><th>操作</th></tr></thead>
             <tbody id="unanswered-questions"></tbody>
           </table>
         </div>
-        <p id="unanswered-empty" class="muted" hidden>本月沒有未能理解的問題。</p>
+        <p id="unanswered-empty" class="muted" hidden>目前沒有未能處理的使用者訊息。</p>
       </section>
       <section class="panel">
         <h2>LINE 聊天室功能選單</h2>
@@ -358,7 +358,7 @@
         document.querySelector("#unanswered-count").textContent =
           numberFormat.format(data.unanswered.count);
         document.querySelector("#unanswered-summary").textContent =
-          `本月共 ${numberFormat.format(data.unanswered.count)} 則；以下顯示最新 20 筆。`;
+          `目前共 ${numberFormat.format(data.unanswered.count)} 則；以下顯示最新 20 筆。`;
 
         const unansweredRows = document.querySelector("#unanswered-questions");
         unansweredRows.replaceChildren();
@@ -372,7 +372,15 @@
           const question = document.createElement("td");
           question.className = "description";
           question.textContent = item.question;
-          row.append(time, question);
+          const actionCell = document.createElement("td");
+          const deleteButton = document.createElement("button");
+          deleteButton.type = "button";
+          deleteButton.className = "delete-button";
+          deleteButton.textContent = "刪除";
+          deleteButton.setAttribute("aria-label", `刪除未處理訊息 ${item.id}`);
+          deleteButton.addEventListener("click", () => deleteUnansweredQuestion(item.id));
+          actionCell.append(deleteButton);
+          row.append(time, question, actionCell);
           unansweredRows.append(row);
         }
         document.querySelector("#unanswered-empty").hidden = data.unanswered.recent.length > 0;
@@ -467,6 +475,27 @@
           await loadDashboard(currentPage);
         } catch (error) {
           errorElement.textContent = error instanceof Error ? error.message : "刪除記帳失敗";
+        }
+      }
+
+      async function deleteUnansweredQuestion(id) {
+        if (!window.confirm("確定要刪除這則未能處理的使用者訊息嗎？")) {
+          return;
+        }
+        const errorElement = document.querySelector("#error");
+        errorElement.textContent = "";
+        try {
+          const response = await fetch(
+            `/api/unanswered-questions/${encodeURIComponent(id)}`,
+            { method: "DELETE" },
+          );
+          if (!response.ok) {
+            throw new Error(`刪除訊息失敗（HTTP ${response.status}）`);
+          }
+          await loadDashboard(currentPage);
+        } catch (error) {
+          errorElement.textContent =
+            error instanceof Error ? error.message : "刪除未處理訊息失敗";
         }
       }
 

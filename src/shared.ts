@@ -1,7 +1,12 @@
+/** 跨模組共用的 Worker 綁定型別；敏感值由 Cloudflare Secrets 或本機 vars 提供。 */
 export interface Env {
   ASSETS: Fetcher;
   DB: D1Database;
   DASHBOARD_PASSWORD: string;
+  AI: Ai;
+  AI_GATEWAY_ID: string;
+  AI_GATEWAY_URL: string;
+  CF_AIG_TOKEN: string;
   GEMINI_API_KEY: string;
   LINE_ALLOWED_USER_ID: string;
   LINE_CHANNEL_ACCESS_TOKEN: string;
@@ -17,6 +22,7 @@ export interface LineWebhookEvent {
   postback?: { data?: string; params?: { date?: string } };
 }
 
+/** 快速記帳逐步收集資料時保存的狀態；過期後會清除並要求使用者重新開始。 */
 export interface QuickExpenseSession {
   step: "amount" | "category" | "description" | "date";
   amount: number | null;
@@ -32,6 +38,7 @@ export interface Expense {
   occurredAt: string;
 }
 
+/** 刪除／編輯記帳時用來定位原紀錄的條件；latest 表示只取最新一筆。 */
 export interface ExpenseDeletionCriteria {
   description?: string;
   category?: string;
@@ -133,36 +140,42 @@ export interface ExpenseEditChanges {
   date?: string;
 }
 
+// 類別順序同時用於 LINE 圖表配色，新增類別時要同步確認顏色陣列。
 export const CATEGORIES = [
-  "餐飲",
-  "交通",
   "購物",
-  "居家",
+  "吃喝",
+  "交通",
   "娛樂",
+  "生活",
+  "學習",
   "醫療",
-  "教育",
-  "其他",
+  "投資",
+  "旅行",
 ] as const;
 
 export const CATEGORY_CHART_COLORS = [
+  "#e29c3d",
   "#176b58",
   "#3384a5",
-  "#e29c3d",
-  "#9a6ac1",
   "#d45d5d",
-  "#70a64b",
+  "#9a6ac1",
   "#d17b45",
+  "#70a64b",
+  "#5c6bc0",
   "#7b8794",
 ];
 
+// 業務輸入上限：金額以新台幣整數計，月預算上限避免異常值污染統計。
 export const MAX_AMOUNT = 1_000_000;
 export const MAX_MONTHLY_BUDGET = 100_000_000;
 export const GEMINI_MODEL = "gemini-3.1-flash-lite";
+export const GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite";
+export const WORKERS_AI_FALLBACK_MODEL = "@cf/google/gemma-4-26b-a4b-it";
 export const EXPENSES_PAGE_SIZE = 10;
 export const MONTHLY_LIST_PAGE_SIZE = 5;
 export const PENDING_EDIT_TARGET_MINUTES = 10;
 export const QUICK_EXPENSE_SESSION_TTL_MS = 15 * 60 * 1000;
-// 固定格式器與指令規則只建立一次，避免每則訊息重複配置。
+// 共用格式器與固定指令規則在模組載入時建立一次，避免每則訊息重複配置。
 export const TAIPEI_DATE_FORMATTER = new Intl.DateTimeFormat("en-CA", {
   timeZone: "Asia/Taipei",
   year: "numeric",
@@ -175,13 +188,12 @@ export const MANUAL_EXPENSE_PATTERN = new RegExp(
   "u",
 );
 export const FUNCTION_MENU_ACTIONS = [
-  { label: "快速記帳", text: "快速記帳" },
-  { label: "修改記帳", text: "修改記帳" },
   { label: "本月支出明細", text: "本月支出明細" },
   { label: "本月支出長條圖", text: "本月支出長條圖" },
 ];
 
 export function taipeiDate(): string {
+  // 用明確的台北時區產生 YYYY-MM-DD，不依賴 Worker 執行環境的預設時區。
   const parts = TAIPEI_DATE_FORMATTER.formatToParts(new Date());
   const part = (type: Intl.DateTimeFormatPartTypes) =>
     parts.find((value) => value.type === type)?.value ?? "";
@@ -189,6 +201,7 @@ export function taipeiDate(): string {
 }
 
 export function isDate(value: string): boolean {
+  // 先檢查格式，再 round-trip 驗證日曆日期，拒絕 2026-02-31 這類不存在日期。
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
     return false;
   }
