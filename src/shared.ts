@@ -172,7 +172,7 @@ export const GEMINI_MODEL = "gemini-3.1-flash-lite";
 export const GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite";
 export const WORKERS_AI_FALLBACK_MODEL = "@cf/google/gemma-4-26b-a4b-it";
 export const EXPENSES_PAGE_SIZE = 10;
-export const MONTHLY_LIST_PAGE_SIZE = 5;
+export const MONTHLY_LIST_PAGE_SIZE = 10;
 export const PENDING_EDIT_TARGET_MINUTES = 10;
 export const QUICK_EXPENSE_SESSION_TTL_MS = 15 * 60 * 1000;
 // 共用格式器與固定指令規則在模組載入時建立一次，避免每則訊息重複配置。

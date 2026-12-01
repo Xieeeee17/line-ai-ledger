@@ -26,6 +26,8 @@ import type {
   QuickExpenseSession,
 } from "./shared.ts";
 
+const MONTHLY_LIST_QUERY_CATEGORY = "__monthly_list__";
+
 /**
  * 記帳對話的主要協調器：先處理快速輸入與本機指令，再視模型狀態呼叫 Gemini；
  * 新增、編輯與刪除都先建立待確認狀態，不會因單次自然語言解析直接改動正式資料。
@@ -100,27 +102,11 @@ export async function handleMessage(text: string, userId: string, env: Env): Pro
     }
     const uncategorizedExpense = parseUncategorizedExpenseInput(text);
     if (uncategorizedExpense) {
-      const learnedCategory = await getLearnedExpenseCategory(
-        userId,
-        uncategorizedExpense.description,
-        env,
-      );
-      if (learnedCategory) {
-        const reply = await savePendingExpense(
-          userId,
-          {
-            ...uncategorizedExpense,
-            category: learnedCategory,
-            occurredAt: new Date(`${taipeiDate()}T12:00:00+08:00`).toISOString(),
-          },
-          env,
-        );
-        return recoveryNotice ? addNotice(reply, recoveryNotice) : reply;
-      }
-      const reply = await requestExpenseCategorySelection(
+      const reply = await prepareUncategorizedExpense(
         userId,
         uncategorizedExpense,
         env,
+        false,
       );
       return recoveryNotice ? addNotice(reply, recoveryNotice) : reply;
     }
@@ -182,6 +168,22 @@ async function runCommandFallback(
       justFailed
         ? "目前模型無法使用，已切換至指令記帳模式。"
         : "模型仍無法使用，已使用指令記帳模式。",
+    );
+  }
+
+  const uncategorizedExpense = parseUncategorizedExpenseInput(text);
+  if (uncategorizedExpense) {
+    const reply = await prepareUncategorizedExpense(
+      userId,
+      uncategorizedExpense,
+      env,
+      true,
+    );
+    return addNotice(
+      reply,
+      justFailed
+        ? "目前模型無法使用，已切換至指令記帳模式。"
+        : "模型仍無法使用，已切換至指令記帳模式。",
     );
   }
 
@@ -481,6 +483,8 @@ async function handleLocalCommand(
   if (["修理", "維修", "修繕"].includes(text.trim())) {
     return "你是要記錄修理支出，還是查詢修理紀錄？記帳請補充品項與金額，例如「修理水龍頭 500 元」。";
   }
+  const timingQuery = parseExpenseTimingQuestion(text);
+  if (timingQuery !== null) return getExpenseHistoryForItem(userId, timingQuery, env);
   if (
     /^(?:請|幫我)?\s*(?:刪除|刪掉|清除|移除)\s*(?:所有|全部)(?:的)?\s*(?:記帳|紀錄|記錄|支出|帳目)(?:資料)?$/u.test(
       text.trim(),
@@ -516,14 +520,7 @@ async function handleLocalCommand(
       return getMonthlySummary(userId, monthCommand.month, env);
     }
     if (monthCommand.intent === "details") {
-      return getExpenseSearchPage(
-        userId,
-        monthCommand.startDate,
-        monthCommand.endDate,
-        null,
-        0,
-        env,
-      );
+      return getMonthlyExpensesPage(userId, 0, env, monthCommand.month);
     }
     return getCategoryChartReply(userId, env, monthCommand.month);
   }
@@ -537,12 +534,12 @@ async function handleLocalCommand(
     return quickReplyMessage(
       [
         "📒 記帳：直接說「午餐 120」，再按確認或取消。",
-        "📋 查詢：可看本月明細、每月類別長條圖或最近紀錄。",
+        "📋 查詢：可看本月明細、每月類別長條圖或最近紀錄，也可問「我什麼時候買了咖啡？」。",
         "✏️ 編輯：說「修改記帳」開始，或說「把昨天午餐改成 150 元」。",
         "🗑️ 刪除：說「刪除昨天午餐」，確認後可在 5 分鐘內按復原。",
         "💰 預算：說「本月預算 15000」設定或查詢。",
         "⚡ 功能選單可查看本月明細與圖表；輸入「快速記帳」或「修改記帳」仍可啟動相應流程。",
-        "🧾 模型無法使用時，輸入「指令格式」查看備用記帳格式。",
+        "🧾 模型無法使用時可輸入「晚餐 200」；不確定類別時依提示選擇，或輸入「指令格式」查看完整格式。",
       ].join("\n"),
       FUNCTION_MENU_ACTIONS,
     );
@@ -722,6 +719,7 @@ function parseMonthCommand(text: string): MonthCommand | null {
 function getManualCommandHelp(): string {
   return [
     "指令記帳格式：",
+    "模型無法使用時，也可直接輸入「晚餐 200」；不確定類別時會先請你選擇。",
     "指令記帳 金額 類型 品項 [YYYY-MM-DD]",
     "例：指令記帳 120 吃喝 午餐",
     "例：指令記帳 45 交通 公車 2026-11-16",
@@ -805,6 +803,18 @@ function parseUncategorizedExpenseInput(
     return null;
   }
   return { amount, description: normalizedDescription };
+}
+
+function parseExpenseTimingQuestion(text: string): string | null {
+  const normalized = text.trim().replace(/[?？!！。]+$/u, "");
+  const match = /^(?:我)?\s*(?:什麼時候|何時)\s*(.*)$/u.exec(normalized);
+  if (!match) return null;
+  return (match[1] ?? "")
+    .replace(
+      /^(?:(?:有|曾經|曾)\s*)?(?:購買|買|吃|喝|搭乘|搭|使用|用|付款|支付|付|訂購|訂|住宿|住|前往|去|看|繳)(?:了|過)?\s*/u,
+      "",
+    )
+    .trim();
 }
 
 function parseQuickExpenseInput(text: string): Expense | null {
@@ -1064,6 +1074,42 @@ async function getLearnedExpenseCategory(
     .bind(userId, normalizeExpenseItem(description))
     .first<{ category: string }>();
   return CATEGORIES.find((category) => category === learned?.category) ?? null;
+}
+
+function getFallbackExpenseCategory(description: string): (typeof CATEGORIES)[number] | null {
+  const rules: [typeof CATEGORIES[number], RegExp][] = [
+    ["吃喝", /早餐|午餐|晚餐|宵夜|便當|飲料|咖啡|奶茶|外送|火鍋|拉麵|披薩/u],
+    ["交通", /捷運|公車|計程車|高鐵|火車票|車票|加油|停車費|油錢|悠遊卡/u],
+    ["娛樂", /電影票|電影|KTV|演唱會|遊戲|遊樂園/u],
+    ["生活", /房租|水電|電費|水費|瓦斯費|網路費|手機費/u],
+    ["學習", /學費|課程|補習|教材|課本|教科書/u],
+    ["醫療", /看診|掛號|藥局|藥品|藥費|醫院|診所/u],
+    ["投資", /股票|基金|ETF/iu],
+    ["旅行", /機票|住宿|旅館|飯店|旅遊/u],
+  ];
+  const matches = rules.filter(([, pattern]) => pattern.test(description));
+  return matches.length === 1 ? matches[0][0] : null;
+}
+
+async function prepareUncategorizedExpense(
+  userId: string,
+  expense: { amount: number; description: string },
+  env: Env,
+  inferKeywordCategory: boolean,
+): Promise<LineReply> {
+  const category =
+    (await getLearnedExpenseCategory(userId, expense.description, env)) ??
+    (inferKeywordCategory ? getFallbackExpenseCategory(expense.description) : null);
+  if (!category) return requestExpenseCategorySelection(userId, expense, env);
+  return savePendingExpense(
+    userId,
+    {
+      ...expense,
+      category,
+      occurredAt: new Date(`${taipeiDate()}T12:00:00+08:00`).toISOString(),
+    },
+    env,
+  );
 }
 
 async function handleParsedMessage(
@@ -1622,6 +1668,31 @@ async function listRecentExpenses(userId: string, env: Env): Promise<string> {
     .join("\n");
 }
 
+async function getExpenseHistoryForItem(
+  userId: string,
+  description: string,
+  env: Env,
+): Promise<string> {
+  if (!description) return "請補充要查詢的品項，例如「我什麼時候買了咖啡？」。";
+  if (description.length > 100) return "品項關鍵字太長，請縮短後再查詢。";
+  const { results } = await env.DB.prepare(
+    `SELECT amount, category, description, occurred_at
+     FROM expenses
+     WHERE user_id = ? AND instr(lower(description), lower(?)) > 0
+     ORDER BY occurred_at DESC, id DESC LIMIT ?`,
+  )
+    .bind(userId, description, EXPENSES_PAGE_SIZE)
+    .all<{ amount: number; category: string; description: string; occurred_at: string }>();
+  if (results.length === 0) return `找不到品項包含「${description}」的記帳紀錄。`;
+  return [
+    `品項包含「${description}」的記錄（最多顯示最近 ${EXPENSES_PAGE_SIZE} 筆）：`,
+    ...results.map(
+      (row) =>
+        `${row.occurred_at.slice(0, 10)}｜${row.category}｜${row.description}｜NT$${row.amount}`,
+    ),
+  ].join("\n");
+}
+
 async function getDateRangeSummary(
   userId: string,
   from: string,
@@ -1698,26 +1769,58 @@ async function getMonthlyExpensesPage(
   userId: string,
   requestedPage: number,
   env: Env,
+  requestedMonth: string = taipeiDate().slice(0, 7),
 ): Promise<LineReply> {
-  // Flex 列表固定每頁五筆，另外顯示本月合計與筆數；查詢頁碼存入使用者專屬狀態。
-  const month = taipeiDate().slice(0, 7);
-  const summary = await env.DB.prepare(
-    `SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
-     FROM expenses WHERE user_id = ? AND substr(occurred_at, 1, 7) = ?`,
-  )
-    .bind(userId, month)
-    .first<{ total: number; count: number }>();
+  // Flex 列表每頁顯示十筆；月份與頁碼使用既有的使用者專屬查詢狀態保存。
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/u.test(requestedMonth)) {
+    return "月份格式無效，請使用「10月明細」或「2026年10月明細」。";
+  }
+  const month = requestedMonth;
+  const [summary, budget] = await Promise.all([
+    env.DB.prepare(
+      `SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
+       FROM expenses WHERE user_id = ? AND substr(occurred_at, 1, 7) = ?`,
+    )
+      .bind(userId, month)
+      .first<{ total: number; count: number }>(),
+    getMonthlyBudget(userId, month, env),
+  ]);
   const totalCount = summary?.count ?? 0;
   const totalPages = Math.max(1, Math.ceil(totalCount / MONTHLY_LIST_PAGE_SIZE));
   const page = Math.max(0, Math.min(requestedPage, totalPages - 1));
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO monthly_expense_list_sessions (user_id, page)
-       VALUES (?, ?)
-       ON CONFLICT(user_id) DO UPDATE SET page = excluded.page`,
-    ).bind(userId, page),
-    env.DB.prepare("DELETE FROM expense_query_sessions WHERE user_id = ?").bind(userId),
-  ]);
+  const currentMonth = month === taipeiDate().slice(0, 7);
+  if (currentMonth) {
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO monthly_expense_list_sessions (user_id, page)
+         VALUES (?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET page = excluded.page`,
+      ).bind(userId, page),
+      env.DB.prepare("DELETE FROM expense_query_sessions WHERE user_id = ?").bind(userId),
+    ]);
+  } else {
+    const year = Number(month.slice(0, 4));
+    const monthNumber = Number(month.slice(5, 7));
+    const lastDay = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate();
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO expense_query_sessions (user_id, start_date, end_date, category, page)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           start_date = excluded.start_date,
+           end_date = excluded.end_date,
+           category = excluded.category,
+           page = excluded.page`,
+      ).bind(
+        userId,
+        `${month}-01`,
+        `${month}-${String(lastDay).padStart(2, "0")}`,
+        MONTHLY_LIST_QUERY_CATEGORY,
+        page,
+      ),
+      env.DB.prepare("DELETE FROM monthly_expense_list_sessions WHERE user_id = ?").bind(userId),
+    ]);
+  }
   const { results } = await env.DB.prepare(
     `SELECT id, amount, category, description, occurred_at
      FROM expenses
@@ -1730,8 +1833,14 @@ async function getMonthlyExpensesPage(
   const actions: { label: string; text: string }[] = [];
   if (page > 0) actions.push({ label: "上一頁", text: "上一頁" });
   if (page + 1 < totalPages) actions.push({ label: "下一頁", text: "下一頁" });
+  const budgetLine =
+    budget === null
+      ? `${month} 尚未設定預算`
+      : `預算 NT$${formatter.format(budget)}（已用 ${Math.floor(
+          ((summary?.total ?? 0) / budget) * 100,
+        )}%）`;
   const contents: LineFlexComponent[] = [
-    { type: "text", text: `${month} 本月記帳`, size: "lg", weight: "bold" },
+    { type: "text", text: `${month} 記帳明細`, size: "lg", weight: "bold" },
     {
       type: "box",
       layout: "horizontal",
@@ -1752,6 +1861,7 @@ async function getMonthlyExpensesPage(
         },
       ],
     },
+    { type: "text", text: budgetLine, size: "sm", color: "#64727d" },
     {
       type: "text",
       text: totalCount > 0 ? `第 ${page + 1} / ${totalPages} 頁` : "本月還沒有記帳紀錄",
@@ -1819,7 +1929,7 @@ async function getMonthlyExpensesPage(
   }
   const flexMessage: LineFlexMessage = {
     type: "flex",
-    altText: `${month} 本月記帳 ${totalCount} 筆，合計 NT$${formatter.format(summary?.total ?? 0)}`,
+    altText: `${month} 記帳明細 ${totalCount} 筆，合計 NT$${formatter.format(summary?.total ?? 0)}`,
     ...(actions.length > 0 ? { quickReply: { items: makeQuickReplyItems(actions) } } : {}),
     contents: {
       type: "bubble",
@@ -1853,8 +1963,21 @@ async function changeExpensePage(
      FROM expense_query_sessions WHERE user_id = ?`,
   )
     .bind(userId)
-    .first<{ start_date: string; end_date: string; category: string | null; page: number }>();
+    .first<{
+      start_date: string;
+      end_date: string;
+      category: string | null;
+      page: number;
+    }>();
   if (!session) return "請先查詢日期區間，例如「查詢 2026-10-01 至 2026-10-31」。";
+  if (session.category === MONTHLY_LIST_QUERY_CATEGORY) {
+    return getMonthlyExpensesPage(
+      userId,
+      session.page + direction,
+      env,
+      session.start_date.slice(0, 7),
+    );
+  }
   return getExpenseSearchPage(
     userId,
     session.start_date,
@@ -1953,7 +2076,10 @@ async function getCategoryChartReply(
   env: Env,
   month: string = taipeiDate().slice(0, 7),
 ): Promise<LineReply> {
-  const categories = await getMonthlyCategoryAmounts(userId, month, env);
+  const [categories, budget] = await Promise.all([
+    getMonthlyCategoryAmounts(userId, month, env),
+    getMonthlyBudget(userId, month, env),
+  ]);
   const total = categories.reduce((sum, item) => sum + item.amount, 0);
   const maximum = Math.max(...categories.map((item) => item.amount), 1);
   const amountFormatter = REPORT_NUMBER_FORMATTER;
@@ -2004,6 +2130,10 @@ async function getCategoryChartReply(
       },
     ];
   });
+  const budgetLine =
+    budget === null
+      ? `${month} 尚未設定預算`
+      : `預算 NT$${amountFormatter.format(budget)}（已用 ${Math.floor((total / budget) * 100)}%）`;
   return [
     {
       type: "flex",
@@ -2018,6 +2148,7 @@ async function getCategoryChartReply(
           contents: [
             { type: "text", text: `${month} 類別支出`, size: "lg", weight: "bold" },
             { type: "text", text: `合計 NT$${amountFormatter.format(total)}`, size: "md", weight: "bold" },
+            { type: "text", text: budgetLine, size: "sm", color: "#64727d" },
             ...rows,
           ],
         },

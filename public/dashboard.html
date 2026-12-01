@@ -307,13 +307,14 @@
         maximumFractionDigits: 0,
       });
       const categoryColors = [
+        "#e29c3d",
         "#176b58",
         "#3384a5",
-        "#e29c3d",
-        "#9a6ac1",
         "#d45d5d",
-        "#70a64b",
+        "#9a6ac1",
         "#d17b45",
+        "#70a64b",
+        "#5c6bc0",
         "#7b8794",
       ];
 
@@ -346,8 +347,14 @@
           currencyFormat.format(data.expenses.monthlyTotal);
         document.querySelector("#monthly-count").textContent =
           numberFormat.format(data.expenses.monthlyCount);
+        const budgetPercent =
+          data.expenses.budget === null
+            ? null
+            : Math.floor((data.expenses.monthlyTotal / data.expenses.budget) * 100);
         document.querySelector("#monthly-budget").textContent =
-          data.expenses.budget === null ? "未設定" : currencyFormat.format(data.expenses.budget);
+          data.expenses.budget === null
+            ? "未設定"
+            : `${currencyFormat.format(data.expenses.budget)}（已用 ${budgetPercent}%）`;
         document.querySelector("#gemini-requests").textContent =
           numberFormat.format(data.gemini.monthlyRequests);
         document.querySelector("#gemini-tokens").textContent =
@@ -392,7 +399,11 @@
           ? "重新連結常駐功能選單"
           : "設定常駐功能選單";
 
-        renderCategoryChart(data.expenses.byCategory);
+        renderCategoryChart(
+          data.expenses.byCategory,
+          data.expenses.monthlyTotal,
+          data.expenses.budget,
+        );
         currentPage = data.expenses.page;
         totalPages = data.expenses.totalPages;
         document.querySelector("#page-status").textContent =
@@ -427,10 +438,18 @@
         document.querySelector("#empty").hidden = data.expenses.recent.length > 0;
       }
 
-      function renderCategoryChart(categories) {
+      function renderCategoryChart(categories, monthlyTotal, budget) {
         const chart = document.querySelector("#category-chart");
         const maximum = Math.max(0, ...categories.map((item) => item.amount));
         chart.replaceChildren();
+
+        const budgetNote = document.createElement("p");
+        budgetNote.className = "muted";
+        budgetNote.textContent =
+          budget === null
+            ? "尚未設定本月預算"
+            : `預算 ${currencyFormat.format(budget)}（已用 ${Math.floor((monthlyTotal / budget) * 100)}%）`;
+        chart.append(budgetNote);
 
         categories.forEach((item, index) => {
           const color = categoryColors[index % categoryColors.length];
@@ -454,7 +473,9 @@
 
         chart.setAttribute(
           "aria-label",
-          "本月各類別支出長條圖，每列顯示類別名稱和金額",
+          budget === null
+            ? "本月各類別支出長條圖，尚未設定預算"
+            : `本月各類別支出長條圖，預算 ${currencyFormat.format(budget)}，已用 ${Math.floor((monthlyTotal / budget) * 100)}%`,
         );
       }
 
