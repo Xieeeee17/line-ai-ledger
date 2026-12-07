@@ -212,17 +212,21 @@ class FakeStatement {
       return this.database.richMenuConfig;
     }
     if (
-      query.includes("COUNT(*) AS count FROM expenses") &&
+      query.includes("COUNT(*) AS count") &&
       query.includes("substr(occurred_at, 1, 10) BETWEEN ? AND ?")
     ) {
       const [userId, from, to] = this.values;
+      const category = query.includes("AND category = ?") ? this.values[3] : null;
+      const matchedExpenses = this.database.expenses.filter(
+        (item) =>
+          item.user_id === userId &&
+          item.occurred_at.slice(0, 10) >= from &&
+          item.occurred_at.slice(0, 10) <= to &&
+          (category === null || item.category === category),
+      );
       return {
-        count: this.database.expenses.filter(
-          (item) =>
-            item.user_id === userId &&
-            item.occurred_at.slice(0, 10) >= from &&
-            item.occurred_at.slice(0, 10) <= to,
-        ).length,
+        count: matchedExpenses.length,
+        total: matchedExpenses.reduce((sum, item) => sum + item.amount, 0),
       };
     }
     if (query.includes("COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count")) {
@@ -327,6 +331,12 @@ class FakeStatement {
         results = results.filter((item) => item.occurred_at.slice(0, 10) === date);
       }
       const limit = query.includes("LIMIT ?") ? Number(this.values.at(-1)) : 6;
+      if (query.includes("ORDER BY occurred_at DESC, id DESC")) {
+        results.sort(
+          (left, right) =>
+            right.occurred_at.localeCompare(left.occurred_at) || right.id - left.id,
+        );
+      }
       return { results: results.slice(0, limit) };
     }
     return { results: [] };
@@ -1027,6 +1037,9 @@ test("LINE chart response is a labeled horizontal bar chart with amounts", async
     assert.match(chartText, /交通/);
     assert.match(chartText, /NT\$1,200/);
     assert.match(chartText, /NT\$300/);
+    assert.match(chartText, /NT\$1,200 \(80\.0%\)/);
+    assert.match(chartText, /NT\$300 \(20\.0%\)/);
+    assert.match(chartText, /NT\$0 \(0\.0%\)/);
     assert.match(chartText, /預算 NT\$3,000（已用 50%）/);
     assert.doesNotMatch(chartText, /金額（X 軸）|NT\$600/);
   } finally {
@@ -1034,7 +1047,61 @@ test("LINE chart response is a labeled horizontal bar chart with amounts", async
   }
 });
 
-test("purchase timing questions search matching expense history locally", async () => {
+test("category chart shows zero-percent shares when the month has no expenses", async () => {
+  const database = new FakeDatabase();
+  const replies = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (isGeminiApiUrl(url)) return makeModelResponse({ intent: "category_summary" });
+    replies.push(JSON.parse(options.body));
+    return new Response(null, { status: 200 });
+  };
+  try {
+    await sendWebhook(database, "本月各類支出圖表", "event-empty-chart");
+    const chart = JSON.stringify(replies[0].messages[0].contents);
+    assert.match(chart, /NT\$0 \(0\.0%\)/);
+    assert.doesNotMatch(chart, /NaN|Infinity/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("model date-range searches return the visual expense detail layout", async () => {
+  const database = new FakeDatabase();
+  database.expenses.push({
+    id: 1,
+    user_id: USER_ID,
+    amount: 560,
+    category: "生活",
+    description: "水電費",
+    occurred_at: "2025-06-15T04:00:00.000Z",
+  });
+  const replies = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (isGeminiApiUrl(url)) {
+      return makeModelResponse({
+        intent: "expense_search",
+        startDate: "2025-01-01",
+        endDate: "2025-12-31",
+      });
+    }
+    replies.push(JSON.parse(options.body));
+    return new Response(null, { status: 200 });
+  };
+  try {
+    await sendWebhook(database, "列出去年所有支出明細", "event-model-date-range-details");
+    const details = replies[0].messages[0];
+    assert.equal(details.type, "flex");
+    assert.match(JSON.stringify(details.contents), /2025-01-01 至 2025-12-31/);
+    assert.match(JSON.stringify(details.contents), /水電費/);
+    assert.match(JSON.stringify(details.contents), /合計 NT\$560/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("purchase timing questions show matching expense history as a Flex list", async () => {
   const database = new FakeDatabase();
   database.expenses.push({
     id: 1,
@@ -1052,8 +1119,52 @@ test("purchase timing questions search matching expense history locally", async 
   };
   try {
     await sendWebhook(database, "我什麼時候購買了咖啡？", "event-purchase-timing");
-    assert.match(replies[0].messages[0].text, /2026-10-12｜吃喝｜咖啡｜NT\$120/);
+    const history = replies[0].messages[0];
+    assert.equal(history.type, "flex");
+    assert.match(JSON.stringify(history.contents), /2026-10-12/);
+    assert.match(JSON.stringify(history.contents), /吃喝/);
+    assert.match(JSON.stringify(history.contents), /咖啡/);
+    assert.match(JSON.stringify(history.contents), /NT\$120/);
     assert.equal(database.unansweredQuestions.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("recent expense requests show a visual Flex detail list", async () => {
+  const database = new FakeDatabase();
+  database.expenses.push(
+    {
+      id: 1,
+      user_id: USER_ID,
+      amount: 80,
+      category: "吃喝",
+      description: "早餐",
+      occurred_at: "2026-10-12T04:00:00.000Z",
+    },
+    {
+      id: 2,
+      user_id: USER_ID,
+      amount: 40,
+      category: "交通",
+      description: "公車",
+      occurred_at: "2026-10-13T04:00:00.000Z",
+    },
+  );
+  const replies = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (isGeminiApiUrl(url)) return makeModelResponse({ intent: "recent_expenses" });
+    replies.push(JSON.parse(options.body));
+    return new Response(null, { status: 200 });
+  };
+  try {
+    await sendWebhook(database, "最近買了什麼？", "event-recent-expense-list");
+    const recent = replies[0].messages[0];
+    assert.equal(recent.type, "flex");
+    assert.match(JSON.stringify(recent.contents), /早餐/);
+    assert.match(JSON.stringify(recent.contents), /公車/);
+    assert.match(JSON.stringify(recent.contents), /合計 NT\$120/);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1100,14 +1211,22 @@ test("model outage keeps month and purchase timing questions on local queries", 
     assert.match(JSON.stringify(monthDetails.contents), /停車費/);
 
     await sendWebhook(database, "我什麼時候購買了什麼", "event-outage-purchase-list");
-    assert.match(replies.at(-1).messages[0].text, /機油/);
-    assert.match(replies.at(-1).messages[0].text, /停車費/);
+    const recent = replies.at(-1).messages[0];
+    assert.equal(recent.type, "flex");
+    assert.match(JSON.stringify(recent.contents), /機油/);
+    assert.match(JSON.stringify(recent.contents), /停車費/);
 
     await sendWebhook(database, "我什麼時候換機油", "event-outage-oil-history");
-    assert.match(replies.at(-1).messages[0].text, /2025-03-12｜生活｜機油｜NT\$120/);
+    const oilHistory = replies.at(-1).messages[0];
+    assert.equal(oilHistory.type, "flex");
+    assert.match(JSON.stringify(oilHistory.contents), /2025-03-12/);
+    assert.match(JSON.stringify(oilHistory.contents), /NT\$120/);
 
     await sendWebhook(database, "停車費什麼時候繳的", "event-outage-parking-history");
-    assert.match(replies.at(-1).messages[0].text, /2025-03-19｜交通｜停車費｜NT\$40/);
+    const parkingHistory = replies.at(-1).messages[0];
+    assert.equal(parkingHistory.type, "flex");
+    assert.match(JSON.stringify(parkingHistory.contents), /2025-03-19/);
+    assert.match(JSON.stringify(parkingHistory.contents), /NT\$40/);
     assert.equal(database.unansweredQuestions.length, 0);
   } finally {
     globalThis.fetch = originalFetch;
@@ -1692,6 +1811,60 @@ test("historical month details use the visual list and keep the selected month w
   }
 });
 
+test("yearly detail queries show a paginated visual list", async () => {
+  const database = new FakeDatabase();
+  for (let index = 1; index <= 11; index += 1) {
+    const month = String(index).padStart(2, "0");
+    database.expenses.push({
+      id: index,
+      user_id: USER_ID,
+      amount: index * 100,
+      category: "購物",
+      description: `年度品項${index}`,
+      occurred_at: `2025-${month}-10T04:00:00.000Z`,
+    });
+  }
+  database.expenses.push({
+    id: 12,
+    user_id: USER_ID,
+    amount: 999,
+    category: "吃喝",
+    description: "其他年度品項",
+    occurred_at: "2024-12-31T04:00:00.000Z",
+  });
+  const replies = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (isGeminiApiUrl(url)) {
+      throw new Error("Yearly detail commands must be handled locally.");
+    }
+    replies.push(JSON.parse(options.body));
+    return new Response(null, { status: 200 });
+  };
+  try {
+    await sendWebhook(database, "查詢 2025 年的支出明細", "event-year-expense-details");
+    const firstPage = replies[0].messages[0];
+    assert.equal(firstPage.type, "flex");
+    const firstText = JSON.stringify(firstPage.contents);
+    assert.match(firstText, /2025-11-10/);
+    assert.match(firstText, /年度品項2/);
+    assert.doesNotMatch(firstText, /年度品項1"/);
+    assert.doesNotMatch(firstText, /其他年度品項/);
+    assert.match(firstText, /合計 NT\$6,600/);
+    assert.ok(firstPage.quickReply.items.some((item) => item.action.text === "下一頁"));
+
+    await sendWebhook(database, "下一頁", "event-year-expense-details-next");
+    const secondPage = replies.at(-1).messages[0];
+    assert.equal(secondPage.type, "flex");
+    const secondText = JSON.stringify(secondPage.contents);
+    assert.match(secondText, /2025-01-10/);
+    assert.match(secondText, /年度品項1/);
+    assert.doesNotMatch(secondText, /年度品項2/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("previous week expenses are handled locally even when Gemini is unavailable", async () => {
   const database = new FakeDatabase();
   database.modelStatus = {
@@ -1727,8 +1900,10 @@ test("previous week expenses are handled locally even when Gemini is unavailable
   };
   try {
     await sendWebhook(database, "上週花費", "event-previous-week-expenses");
-    assert.ok(replies[0].messages[0].text.includes(previousWeekDate));
-    assert.ok(replies[0].messages[0].text.includes("上週午餐"));
+    const previousWeek = replies[0].messages[0];
+    assert.equal(previousWeek.type, "flex");
+    assert.match(JSON.stringify(previousWeek.contents), new RegExp(previousWeekDate));
+    assert.match(JSON.stringify(previousWeek.contents), /上週午餐/);
     assert.equal(database.unansweredQuestions.length, 0);
   } finally {
     globalThis.fetch = originalFetch;

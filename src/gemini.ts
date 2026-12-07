@@ -36,7 +36,7 @@ export async function parseMessage(text: string, userId: string, env: Env): Prom
     "查詢最近消費明細（例如「最近買了什麼？」）輸出 {\"intent\":\"recent_expenses\"}，代表查詢最近 5 筆。",
     "查詢本月支出合計（例如「這個月花了多少？」）輸出 {\"intent\":\"monthly_total\"}。",
     "查詢本月記帳列表（例如「列出本月記帳」、「本月花了哪些錢？」）輸出 {\"intent\":\"monthly_list\"}。",
-    "查詢某段日期範圍的記帳（例如「查 2026 年 10 月的消費」）輸出 {\"intent\":\"expense_search\",\"startDate\":\"YYYY-MM-DD\",\"endDate\":\"YYYY-MM-DD\",\"category\":類別或null}。",
+    "查詢某段日期範圍的記帳（例如「查 2026 年 10 月的消費」）輸出 {\"intent\":\"expense_search\",\"startDate\":\"YYYY-MM-DD\",\"endDate\":\"YYYY-MM-DD\",\"category\":類別或null}；查詢某年明細時，startDate 設為該年 01-01，endDate 設為該年 12-31。",
     "查詢類別支出圖表（例如「本月各類花多少？」）輸出 {\"intent\":\"category_summary\"}。",
     "詢問預算輸出 {\"intent\":\"budget_query\"}；設定預算輸出 {\"intent\":\"budget_set\",\"amount\":正整數}。",
     "刪除記帳輸出 JSON：{\"intent\":\"delete_expense\",\"description\":品項關鍵字或null,\"category\":類別或null,\"amount\":金額或null,\"date\":\"YYYY-MM-DD\"或null,\"latest\":布林值}。",

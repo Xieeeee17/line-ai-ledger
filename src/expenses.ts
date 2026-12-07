@@ -488,6 +488,10 @@ async function handleLocalCommand(
   }
   const timingQuery = parseExpenseTimingQuestion(text);
   if (timingQuery !== null) return getExpenseHistoryForItem(userId, timingQuery, env);
+  const yearDetails = parseYearDetailsCommand(text);
+  if (yearDetails) {
+    return getExpenseSearchPage(userId, yearDetails.startDate, yearDetails.endDate, null, 0, env);
+  }
   if (
     /^(?:請|幫我)?\s*(?:刪除|刪掉|清除|移除)\s*(?:所有|全部)(?:的)?\s*(?:記帳|紀錄|記錄|支出|帳目)(?:資料)?$/u.test(
       text.trim(),
@@ -661,6 +665,21 @@ function parseRelativeWeekCommand(text: string): RelativeWeekCommand | null {
     return { intent: "details", startDate, endDate };
   }
   return null;
+}
+
+function parseYearDetailsCommand(text: string): { startDate: string; endDate: string } | null {
+  const normalized = text
+    .trim()
+    .replace(/[０-９]/gu, (digit) => String.fromCharCode(digit.charCodeAt(0) - 0xfee0))
+    .replace(/\s+/gu, "")
+    .replace(/^(?:請幫我查|幫我查|請查詢|查詢|請查|查)/u, "");
+  const match = /^(\d{4})年(?:(?:的|全部|所有))?(?:支出)?(?:明細|列表|清單|記錄|紀錄)$/u.exec(
+    normalized,
+  );
+  if (!match) return null;
+  const year = Number(match[1]);
+  if (year < 1000 || year > 9999) return null;
+  return { startDate: `${match[1]}-01-01`, endDate: `${match[1]}-12-31` };
 }
 
 function shiftDate(date: string, days: number): string {
@@ -1657,50 +1676,188 @@ async function cancelPendingExpenseDeletion(userId: string, env: Env): Promise<s
   return result.meta.changes > 0 ? "已取消刪除，記帳仍保留。" : "目前沒有待取消的刪除項目。";
 }
 
-async function listRecentExpenses(userId: string, env: Env): Promise<string> {
+async function listRecentExpenses(userId: string, env: Env): Promise<LineReply> {
   const { results } = await env.DB.prepare(
-    `SELECT amount, category, description, occurred_at
+    `SELECT id, amount, category, description, occurred_at
      FROM expenses WHERE user_id = ?
      ORDER BY occurred_at DESC, id DESC LIMIT 5`,
   )
     .bind(userId)
-    .all<{ amount: number; category: string; description: string; occurred_at: string }>();
-
-  if (results.length === 0) {
-    return "還沒有記帳紀錄。";
-  }
-
-  return results
-    .map(
-      (row) =>
-        `${row.occurred_at.slice(0, 10)}｜${row.category}｜${row.description}｜NT$${row.amount}`,
-    )
-    .join("\n");
+    .all<ExpenseMatch>();
+  return [
+    buildExpenseDetailsFlex({
+      title: "最近消費明細",
+      totalAmount: results.reduce((sum, row) => sum + row.amount, 0),
+      totalCount: results.length,
+      expenses: results,
+      emptyMessage: "還沒有記帳紀錄。",
+    }),
+  ];
 }
 
 async function getExpenseHistoryForItem(
   userId: string,
   description: string,
   env: Env,
-): Promise<string> {
+): Promise<LineReply> {
   if (!description) return "請補充要查詢的品項，例如「我什麼時候買了咖啡？」。";
   if (description.length > 100) return "品項關鍵字太長，請縮短後再查詢。";
   const { results } = await env.DB.prepare(
-    `SELECT amount, category, description, occurred_at
+    `SELECT id, amount, category, description, occurred_at
      FROM expenses
      WHERE user_id = ? AND instr(lower(description), lower(?)) > 0
      ORDER BY occurred_at DESC, id DESC LIMIT ?`,
   )
     .bind(userId, description, EXPENSES_PAGE_SIZE)
-    .all<{ amount: number; category: string; description: string; occurred_at: string }>();
-  if (results.length === 0) return `找不到品項包含「${description}」的記帳紀錄。`;
+    .all<ExpenseMatch>();
   return [
-    `品項包含「${description}」的記錄（最多顯示最近 ${EXPENSES_PAGE_SIZE} 筆）：`,
-    ...results.map(
-      (row) =>
-        `${row.occurred_at.slice(0, 10)}｜${row.category}｜${row.description}｜NT$${row.amount}`,
-    ),
-  ].join("\n");
+    buildExpenseDetailsFlex({
+      title: `品項包含「${description}」的消費明細`,
+      totalAmount: results.reduce((sum, row) => sum + row.amount, 0),
+      totalCount: results.length,
+      expenses: results,
+      emptyMessage: `找不到品項包含「${description}」的記帳紀錄。`,
+    }),
+  ];
+}
+
+interface ExpenseDetailsFlexOptions {
+  title: string;
+  totalAmount: number;
+  totalCount: number;
+  expenses: ExpenseMatch[];
+  page?: number;
+  totalPages?: number;
+  budgetLine?: string;
+  notice?: string;
+  emptyMessage?: string;
+  actions?: { label: string; text: string }[];
+}
+
+function buildExpenseDetailsFlex(options: ExpenseDetailsFlexOptions): LineFlexMessage {
+  const formatter = REPORT_NUMBER_FORMATTER;
+  const contents: LineFlexComponent[] = [
+    { type: "text", text: options.title, size: "lg", weight: "bold", wrap: true },
+    {
+      type: "box",
+      layout: "horizontal",
+      spacing: "sm",
+      backgroundColor: "#eaf4f0",
+      cornerRadius: "md",
+      paddingAll: "md",
+      contents: [
+        {
+          type: "text",
+          text: `共 ${options.totalCount} 筆`,
+          size: "sm",
+          color: "#176b58",
+          flex: 2,
+        },
+        {
+          type: "text",
+          text: `合計 NT$${formatter.format(options.totalAmount)}`,
+          size: "md",
+          weight: "bold",
+          color: "#176b58",
+          align: "end",
+          flex: 3,
+        },
+      ],
+    },
+  ];
+  if (options.notice) {
+    contents.push({ type: "text", text: options.notice, size: "sm", color: "#64727d", wrap: true });
+  }
+  if (options.budgetLine) {
+    contents.push({ type: "text", text: options.budgetLine, size: "sm", color: "#64727d" });
+  }
+  if (options.totalCount > 0 && options.page !== undefined && options.totalPages !== undefined) {
+    contents.push({
+      type: "text",
+      text: `第 ${options.page} / ${options.totalPages} 頁`,
+      size: "xs",
+      color: "#64727d",
+    });
+  } else if (options.totalCount === 0 && options.emptyMessage) {
+    contents.push({ type: "text", text: options.emptyMessage, size: "sm", color: "#64727d", wrap: true });
+  }
+
+  for (const [index, expense] of options.expenses.entries()) {
+    contents.push(
+      {
+        type: "box",
+        layout: "horizontal",
+        spacing: "sm",
+        contents: [
+          {
+            type: "box",
+            layout: "vertical",
+            flex: 3,
+            spacing: "xs",
+            contents: [
+              {
+                type: "text",
+                text: expense.occurred_at.slice(0, 10),
+                size: "xs",
+                color: "#64727d",
+              },
+              {
+                type: "text",
+                text: expense.category,
+                size: "sm",
+                weight: "bold",
+                color:
+                  CATEGORY_CHART_COLORS[
+                    Math.max(
+                      0,
+                      CATEGORIES.indexOf(expense.category as (typeof CATEGORIES)[number]),
+                    )
+                  ],
+              },
+            ],
+          },
+          {
+            type: "text",
+            text: expense.description,
+            size: "sm",
+            weight: "bold",
+            flex: 5,
+            wrap: true,
+          },
+          {
+            type: "text",
+            text: `NT$${formatter.format(expense.amount)}`,
+            size: "sm",
+            weight: "bold",
+            align: "end",
+            flex: 3,
+            wrap: true,
+          },
+        ],
+      },
+      ...(index < options.expenses.length - 1
+        ? [{ type: "separator" as const, margin: "sm", color: "#edf1f3" }]
+        : []),
+    );
+  }
+
+  return {
+    type: "flex",
+    altText: `${options.title} ${options.totalCount} 筆，合計 NT$${formatter.format(options.totalAmount)}`,
+    ...(options.actions && options.actions.length > 0
+      ? { quickReply: { items: makeQuickReplyItems(options.actions) } }
+      : {}),
+    contents: {
+      type: "bubble",
+      body: {
+        type: "box",
+        layout: "vertical",
+        spacing: "md",
+        paddingAll: "lg",
+        contents,
+      },
+    },
+  };
 }
 
 async function getDateRangeSummary(
@@ -1734,13 +1891,13 @@ async function getExpenseSearchPage(
   const categoryFilter = category ? " AND category = ?" : "";
   const bindings: (string | number)[] = [userId, from, to];
   if (category) bindings.push(category);
-  const count = await env.DB.prepare(
-    `SELECT COUNT(*) AS count FROM expenses
+  const summary = await env.DB.prepare(
+    `SELECT COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total FROM expenses
      WHERE user_id = ? AND substr(occurred_at, 1, 10) BETWEEN ? AND ?${categoryFilter}`,
   )
     .bind(...bindings)
-    .first<{ count: number }>();
-  const totalCount = count?.count ?? 0;
+    .first<{ count: number; total: number }>();
+  const totalCount = summary?.count ?? 0;
   const totalPages = Math.max(1, Math.ceil(totalCount / EXPENSES_PAGE_SIZE));
   const page = Math.max(0, Math.min(requestedPage, totalPages - 1));
   await env.DB.batch([
@@ -1756,23 +1913,32 @@ async function getExpenseSearchPage(
     env.DB.prepare("DELETE FROM monthly_expense_list_sessions WHERE user_id = ?").bind(userId),
   ]);
 
-  if (totalCount === 0) return "這段日期區間沒有記帳紀錄。";
-  const { results } = await env.DB.prepare(
-    `SELECT id, amount, category, description, occurred_at
-     FROM expenses
-     WHERE user_id = ? AND substr(occurred_at, 1, 10) BETWEEN ? AND ?${categoryFilter}
-     ORDER BY occurred_at DESC, id DESC LIMIT ? OFFSET ?`,
-  )
-    .bind(...bindings, EXPENSES_PAGE_SIZE, page * EXPENSES_PAGE_SIZE)
-    .all<ExpenseMatch>();
-  const lines = results.map((expense) => formatExpenseMatch(expense));
+  const { results } =
+    totalCount === 0
+      ? { results: [] as ExpenseMatch[] }
+      : await env.DB.prepare(
+          `SELECT id, amount, category, description, occurred_at
+           FROM expenses
+           WHERE user_id = ? AND substr(occurred_at, 1, 10) BETWEEN ? AND ?${categoryFilter}
+           ORDER BY occurred_at DESC, id DESC LIMIT ? OFFSET ?`,
+        )
+          .bind(...bindings, EXPENSES_PAGE_SIZE, page * EXPENSES_PAGE_SIZE)
+          .all<ExpenseMatch>();
   const actions: { label: string; text: string }[] = [];
   if (page > 0) actions.push({ label: "上一頁", text: "上一頁" });
   if (page + 1 < totalPages) actions.push({ label: "下一頁", text: "下一頁" });
-  return quickReplyMessage(
-    `${from} 至 ${to}（${category ?? "全部類別"}）第 ${page + 1}/${totalPages} 頁，共 ${totalCount} 筆：\n${lines.join("\n")}`,
-    actions,
-  );
+  return [
+    buildExpenseDetailsFlex({
+      title: `${from} 至 ${to}（${category ?? "全部類別"}）支出明細`,
+      totalAmount: summary?.total ?? 0,
+      totalCount,
+      expenses: results,
+      page: page + 1,
+      totalPages,
+      emptyMessage: "這段日期區間沒有記帳紀錄。",
+      actions,
+    }),
+  ];
 }
 
 async function getMonthlyExpensesPage(
@@ -1839,120 +2005,29 @@ async function getMonthlyExpensesPage(
   )
     .bind(userId, month, MONTHLY_LIST_PAGE_SIZE, page * MONTHLY_LIST_PAGE_SIZE)
     .all<ExpenseMatch>();
-  const formatter = REPORT_NUMBER_FORMATTER;
   const actions: { label: string; text: string }[] = [];
   if (page > 0) actions.push({ label: "上一頁", text: "上一頁" });
   if (page + 1 < totalPages) actions.push({ label: "下一頁", text: "下一頁" });
+  const formatter = REPORT_NUMBER_FORMATTER;
   const budgetLine =
     budget === null
       ? `${month} 尚未設定預算`
       : `預算 NT$${formatter.format(budget)}（已用 ${Math.floor(
           ((summary?.total ?? 0) / budget) * 100,
         )}%）`;
-  const contents: LineFlexComponent[] = [
-    { type: "text", text: `${month} 記帳明細`, size: "lg", weight: "bold" },
-    {
-      type: "box",
-      layout: "horizontal",
-      spacing: "sm",
-      backgroundColor: "#eaf4f0",
-      cornerRadius: "md",
-      paddingAll: "md",
-      contents: [
-        { type: "text", text: `共 ${totalCount} 筆`, size: "sm", color: "#176b58", flex: 2 },
-        {
-          type: "text",
-          text: `合計 NT$${formatter.format(summary?.total ?? 0)}`,
-          size: "md",
-          weight: "bold",
-          color: "#176b58",
-          align: "end",
-          flex: 3,
-        },
-      ],
-    },
-    { type: "text", text: budgetLine, size: "sm", color: "#64727d" },
-    {
-      type: "text",
-      text: totalCount > 0 ? `第 ${page + 1} / ${totalPages} 頁` : "本月還沒有記帳紀錄",
-      size: "xs",
-      color: "#64727d",
-    },
+  return [
+    buildExpenseDetailsFlex({
+      title: `${month} 記帳明細`,
+      totalAmount: summary?.total ?? 0,
+      totalCount,
+      expenses: results,
+      page: page + 1,
+      totalPages,
+      budgetLine,
+      emptyMessage: "本月還沒有記帳紀錄。",
+      actions,
+    }),
   ];
-  for (const [index, expense] of results.entries()) {
-    contents.push(
-      {
-        type: "box",
-        layout: "horizontal",
-        spacing: "sm",
-        contents: [
-          {
-            type: "box",
-            layout: "vertical",
-            flex: 3,
-            spacing: "xs",
-            contents: [
-              {
-                type: "text",
-                text: expense.occurred_at.slice(0, 10),
-                size: "xs",
-                color: "#64727d",
-              },
-              {
-                type: "text",
-                text: expense.category,
-                size: "sm",
-                weight: "bold",
-                color:
-                  CATEGORY_CHART_COLORS[
-                    Math.max(
-                      0,
-                      CATEGORIES.indexOf(expense.category as (typeof CATEGORIES)[number]),
-                    )
-                  ],
-              },
-            ],
-          },
-          {
-            type: "text",
-            text: expense.description,
-            size: "sm",
-            weight: "bold",
-            flex: 5,
-            wrap: true,
-          },
-          {
-            type: "text",
-            text: `NT$${formatter.format(expense.amount)}`,
-            size: "sm",
-            weight: "bold",
-            align: "end",
-            flex: 3,
-            wrap: true,
-          },
-        ],
-      },
-      ...(index < results.length - 1
-        ? [{ type: "separator" as const, margin: "sm", color: "#edf1f3" }]
-        : []),
-    );
-  }
-  const flexMessage: LineFlexMessage = {
-    type: "flex",
-    altText: `${month} 記帳明細 ${totalCount} 筆，合計 NT$${formatter.format(summary?.total ?? 0)}`,
-    ...(actions.length > 0 ? { quickReply: { items: makeQuickReplyItems(actions) } } : {}),
-    contents: {
-      type: "bubble",
-      body: {
-        type: "box",
-        layout: "vertical",
-        spacing: "md",
-        paddingAll: "lg",
-        contents,
-      },
-    },
-  };
-  return [flexMessage];
 }
 
 async function changeExpensePage(
@@ -2097,6 +2172,7 @@ async function getCategoryChartReply(
     // 長條寬度以最高支出類別為 100%；零支出仍保留類別列供完整比較。
     const filled = item.amount === 0 ? 0 : Math.max(1, Math.round((item.amount / maximum) * 100));
     const remaining = Math.max(1, 100 - filled);
+    const share = total === 0 ? 0 : (item.amount / total) * 100;
     return [
       {
         type: "box" as const,
@@ -2106,7 +2182,7 @@ async function getCategoryChartReply(
           { type: "text" as const, text: item.category, size: "sm" as const, flex: 3 },
           {
             type: "text" as const,
-            text: `NT$${amountFormatter.format(item.amount)}`,
+            text: `NT$${amountFormatter.format(item.amount)} (${share.toFixed(1)}%)`,
             size: "sm" as const,
             align: "end" as const,
             flex: 4,
