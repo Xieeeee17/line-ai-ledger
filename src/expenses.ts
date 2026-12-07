@@ -483,6 +483,9 @@ async function handleLocalCommand(
   if (["修理", "維修", "修繕"].includes(text.trim())) {
     return "你是要記錄修理支出，還是查詢修理紀錄？記帳請補充品項與金額，例如「修理水龍頭 500 元」。";
   }
+  if (/^(?:我)?\s*(?:什麼時候|何時)\s*(?:購買|買)(?:了|過)?\s*什麼$/u.test(text.trim())) {
+    return listRecentExpenses(userId, env);
+  }
   const timingQuery = parseExpenseTimingQuestion(text);
   if (timingQuery !== null) return getExpenseHistoryForItem(userId, timingQuery, env);
   if (
@@ -807,14 +810,21 @@ function parseUncategorizedExpenseInput(
 
 function parseExpenseTimingQuestion(text: string): string | null {
   const normalized = text.trim().replace(/[?？!！。]+$/u, "");
-  const match = /^(?:我)?\s*(?:什麼時候|何時)\s*(.*)$/u.exec(normalized);
-  if (!match) return null;
-  return (match[1] ?? "")
-    .replace(
-      /^(?:(?:有|曾經|曾)\s*)?(?:購買|買|吃|喝|搭乘|搭|使用|用|付款|支付|付|訂購|訂|住宿|住|前往|去|看|繳)(?:了|過)?\s*/u,
-      "",
-    )
-    .trim();
+  const actionFirstMatch = /^(?:我)?\s*(?:什麼時候|何時)\s*(.*)$/u.exec(normalized);
+  if (actionFirstMatch) {
+    return (actionFirstMatch[1] ?? "")
+      .replace(
+        /^(?:(?:有|曾經|曾)\s*)?(?:購買|買|吃|喝|搭乘|搭|使用|用|付款|支付|付|訂購|訂|住宿|住|前往|去|看|繳費?|換|更換|保養|維修)(?:了|過)?\s*/u,
+        "",
+      )
+      .trim();
+  }
+
+  const itemFirstMatch =
+    /^(.+?)(?:什麼時候|何時)(?:有)?(?:(?:繳費?|付款|支付|購買|買|吃|喝|搭乘|搭|使用|用|訂購|訂|住宿|住|換|更換|保養|維修)(?:了|過)?)(?:的)?$/u.exec(
+      normalized,
+    );
+  return itemFirstMatch?.[1]?.trim() ?? null;
 }
 
 function parseQuickExpenseInput(text: string): Expense | null {

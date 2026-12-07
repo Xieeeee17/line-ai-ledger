@@ -1059,6 +1059,61 @@ test("purchase timing questions search matching expense history locally", async 
   }
 });
 
+test("model outage keeps month and purchase timing questions on local queries", async () => {
+  const database = new FakeDatabase();
+  database.modelStatus = {
+    available: 0,
+    checked_at: new Date().toISOString().replace("T", " ").slice(0, 19),
+  };
+  database.expenses.push(
+    {
+      id: 1,
+      user_id: USER_ID,
+      amount: 120,
+      category: "生活",
+      description: "機油",
+      occurred_at: "2025-03-12T04:00:00.000Z",
+    },
+    {
+      id: 2,
+      user_id: USER_ID,
+      amount: 40,
+      category: "交通",
+      description: "停車費",
+      occurred_at: "2025-03-19T04:00:00.000Z",
+    },
+  );
+  const replies = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (isGeminiApiUrl(url)) {
+      throw new Error("Local query commands must not call Gemini.");
+    }
+    replies.push(JSON.parse(options.body));
+    return new Response(null, { status: 200 });
+  };
+  try {
+    await sendWebhook(database, "2025年3月明細", "event-outage-month-details");
+    const monthDetails = replies.at(-1).messages[0];
+    assert.equal(monthDetails.type, "flex");
+    assert.match(JSON.stringify(monthDetails.contents), /機油/);
+    assert.match(JSON.stringify(monthDetails.contents), /停車費/);
+
+    await sendWebhook(database, "我什麼時候購買了什麼", "event-outage-purchase-list");
+    assert.match(replies.at(-1).messages[0].text, /機油/);
+    assert.match(replies.at(-1).messages[0].text, /停車費/);
+
+    await sendWebhook(database, "我什麼時候換機油", "event-outage-oil-history");
+    assert.match(replies.at(-1).messages[0].text, /2025-03-12｜生活｜機油｜NT\$120/);
+
+    await sendWebhook(database, "停車費什麼時候繳的", "event-outage-parking-history");
+    assert.match(replies.at(-1).messages[0].text, /2025-03-19｜交通｜停車費｜NT\$40/);
+    assert.equal(database.unansweredQuestions.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("model outage parses clear expense keywords into the normal confirmation flow", async () => {
   const database = new FakeDatabase();
   database.modelStatus = {
