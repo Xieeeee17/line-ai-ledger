@@ -24,7 +24,7 @@ test("Gemini API URL matching uses the exact hostname", () => {
     true,
   );
   assert.equal(
-    isGeminiApiUrl("https://generativelanguage.googleapis.com/v1/models/gemini-3.1-flash-lite:generateContent"),
+    isGeminiApiUrl("https://generativelanguage.googleapis.com/v1/models/gemini-3.5-flash-lite:generateContent"),
     true,
   );
   assert.equal(
@@ -63,7 +63,7 @@ test("Gemini requests use the configured AI Gateway URL", async () => {
     await sendWebhook(database, "這個月花多少", "event-ai-gateway");
     assert.equal(
       gatewayUrl,
-      "https://gateway.ai.cloudflare.com/v1/e4b0ef5cca27049d5d815eb165af0193/default/google-ai-studio/v1/models/gemini-3.1-flash-lite:generateContent",
+      "https://gateway.ai.cloudflare.com/v1/e4b0ef5cca27049d5d815eb165af0193/default/google-ai-studio/v1/models/gemini-3.5-flash-lite:generateContent",
     );
     assert.equal(googleApiKey, "test-key");
     assert.equal(gatewayAuthorization, "Bearer test-gateway-token");
@@ -742,7 +742,7 @@ test("manual commands work during model outages and model recovery is detected",
   }
 });
 
-test("Gemini retries transient 499 and 503 responses before processing a message", async () => {
+test("Gemini 3.5 retries transient 499 and 503 responses before processing a message", async () => {
   const database = new FakeDatabase();
   const replies = [];
   const originalFetch = globalThis.fetch;
@@ -772,9 +772,11 @@ test("Gemini retries transient 499 and 503 responses before processing a message
   try {
     await sendWebhook(database, "這個月花多少", "event-gemini-retry");
     assert.equal(geminiRequests, 3);
-    assert.match(geminiUrls[0], /gemini-3\.1-flash-lite/);
-    assert.match(geminiUrls[1], /gemini-3\.1-flash-lite/);
+    assert.match(geminiUrls[0], /gemini-3\.5-flash-lite/);
+    assert.match(geminiUrls[1], /gemini-3\.5-flash-lite/);
     assert.match(geminiUrls[2], /gemini-3\.5-flash-lite/);
+    assert.equal(new Set(geminiUrls).size, 1);
+    assert.doesNotMatch(geminiUrls.join("\n"), /gemini-3\.1-flash-lite/);
     assert.equal(replies.length, 1);
     assert.match(JSON.stringify(replies[0]), /支出共/);
     assert.equal(database.unansweredQuestions.length, 0);

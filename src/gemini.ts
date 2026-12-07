@@ -1,6 +1,5 @@
 import {
   CATEGORIES,
-  GEMINI_FALLBACK_MODEL,
   GEMINI_MODEL,
   MAX_AMOUNT,
   MAX_MONTHLY_BUDGET,
@@ -362,7 +361,7 @@ async function callGeminiApi(
   gatewayUrl: string,
   gatewayToken: string,
 ): Promise<{ response: Response; model: string }> {
-  const maxRetries = 2;
+  const maxRetries = 1;
   const requestTimeoutMs = 5_000;
   const overallTimeoutMs = 12_000;
   const startedAt = Date.now();
@@ -372,7 +371,7 @@ async function callGeminiApi(
     throw new Error("AI Gateway URL and authentication token are required");
   }
 
-  for (const model of [GEMINI_MODEL, GEMINI_FALLBACK_MODEL]) {
+  for (const model of [GEMINI_MODEL]) {
     const modelPath = `/v1/models/${encodeURIComponent(model)}:generateContent`;
     const endpoint = `${normalizedGatewayUrl}${modelPath}`;
 
@@ -424,14 +423,6 @@ async function callGeminiApi(
         continue;
       }
 
-      if (
-        model === GEMINI_MODEL &&
-        response.status === 503
-      ) {
-        console.warn("Primary Gemini model returned 503; switching to Gemini 3.5 Flash Lite");
-        break;
-      }
-
       const retryable =
         response.status === 408 ||
         response.status === 425 ||
@@ -456,7 +447,7 @@ async function callGeminiApi(
     }
   }
 
-  throw new GeminiUnavailableError("All configured Gemini models are unavailable");
+  throw new GeminiUnavailableError("The configured Gemini model is unavailable after retries");
 }
 
 function getGeminiRetryDelay(response: Response | null, attempt: number): number {

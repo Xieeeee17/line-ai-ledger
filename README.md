@@ -1,6 +1,6 @@
 # LINE AI 記帳機器人
 
-個人使用的 LINE Messaging API webhook，部署於 Cloudflare Workers，並以 Cloudflare D1 保存記帳資料與暫存狀態。系統透過 Cloudflare AI Gateway 呼叫 Gemini API 的 `gemini-3.1-flash-lite` 模型解析自然語言消費描述；新增、編輯與刪除都先建立待確認項目，使用者確認後才變更正式資料。Gemini 不可用時改用經 AI Gateway 設定的 Cloudflare Workers AI；兩者都不可用才切換到本機指令模式，並定期探測模型是否恢復。
+個人使用的 LINE Messaging API webhook，部署於 Cloudflare Workers，並以 Cloudflare D1 保存記帳資料與暫存狀態。系統透過 Cloudflare AI Gateway 呼叫 Gemini API 的 `gemini-3.5-flash-lite` 模型解析自然語言消費描述；新增、編輯與刪除都先建立待確認項目，使用者確認後才變更正式資料。Gemini 不可用時改用經 AI Gateway 設定的 Cloudflare Workers AI；兩者都不可用才切換到本機指令模式，並定期探測模型是否恢復。
 
 系統元件、訊息流程、路由、資料表與安全邊界請參閱 [Codegraph 文件](docs/codegraph.md)。
 Git 分支、提交、合併與刪除流程請參閱 [Git 分支工作流程](docs/git-branch-workflow.md)。

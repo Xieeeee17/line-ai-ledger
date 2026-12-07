@@ -168,8 +168,7 @@ export const CATEGORY_CHART_COLORS = [
 // 業務輸入上限：金額以新台幣整數計，月預算上限避免異常值污染統計。
 export const MAX_AMOUNT = 1_000_000;
 export const MAX_MONTHLY_BUDGET = 100_000_000;
-export const GEMINI_MODEL = "gemini-3.1-flash-lite";
-export const GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite";
+export const GEMINI_MODEL = "gemini-3.5-flash-lite";
 export const WORKERS_AI_FALLBACK_MODEL = "@cf/google/gemma-4-26b-a4b-it";
 export const EXPENSES_PAGE_SIZE = 10;
 export const MONTHLY_LIST_PAGE_SIZE = 10;
