@@ -175,7 +175,7 @@ export const MONTHLY_LIST_PAGE_SIZE = 10;
 export const PENDING_EDIT_TARGET_MINUTES = 10;
 export const QUICK_EXPENSE_SESSION_TTL_MS = 15 * 60 * 1000;
 // 共用格式器與固定指令規則在模組載入時建立一次，避免每則訊息重複配置。
-export const TAIPEI_DATE_FORMATTER = new Intl.DateTimeFormat("en-CA", {
+const TAIPEI_DATE_FORMATTER = new Intl.DateTimeFormat("en-CA", {
   timeZone: "Asia/Taipei",
   year: "numeric",
   month: "2-digit",
@@ -197,6 +197,21 @@ export function taipeiDate(): string {
   const part = (type: Intl.DateTimeFormatPartTypes) =>
     parts.find((value) => value.type === type)?.value ?? "";
   return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
+export interface ExpenseMatch {
+  id: number;
+  amount: number;
+  category: string;
+  description: string;
+  occurred_at: string;
+}
+
+export function makeQuickReplyItems(actions: { label: string; text: string }[]): LineQuickReplyItem[] {
+  return actions.map((action) => ({
+    type: "action",
+    action: { type: "message", label: action.label, text: action.text },
+  }));
 }
 
 export function isDate(value: string): boolean {

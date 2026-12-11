@@ -6,4 +6,5 @@ node_modules/
 .env.*
 !.env.example
 wrangler.toml
-git-branch-workflow.md
+.docx/
+.codegraph/
