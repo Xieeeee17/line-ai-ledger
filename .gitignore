@@ -1,4 +1,4 @@
-node_modules/
+﻿node_modules/
 .wrangler/
 .dev.vars*
 !.dev.vars.example
@@ -6,5 +6,5 @@ node_modules/
 .env.*
 !.env.example
 wrangler.toml
-.docx/
+docs/
 .codegraph/
