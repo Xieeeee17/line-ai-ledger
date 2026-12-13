@@ -6,6 +6,26 @@ import { replyToLine } from "../src/line.ts";
 const USER_ID = "allowed-user";
 const SECRET = "test-line-secret";
 
+function messageText(message) {
+  if (message.type === "text") return message.text;
+  const collectText = (component) => {
+    if (component.type === "text") return component.text;
+    if (component.type === "box") return component.contents.map(collectText).join("\n");
+    return "";
+  };
+  return message.contents.body.contents.map(collectText).join("\n");
+}
+
+function flexButtonActions(message) {
+  const actions = [];
+  const collectActions = (component) => {
+    if (component.type === "button") actions.push(component.action);
+    if (component.type === "box") component.contents.forEach(collectActions);
+  };
+  message.contents.footer?.contents.forEach(collectActions);
+  return actions;
+}
+
 function isGeminiApiUrl(url) {
   try {
     const parsed = new URL(String(url));
@@ -114,10 +134,10 @@ test("LINE replies normalize empty text and empty message arrays", async () => {
     await replyToLine("reply-empty-array", [], "test-token");
     await replyToLine("reply-empty-text", "   ", "test-token");
     assert.equal(payloads[0].messages.length, 1);
-    assert.equal(payloads[0].messages[0].type, "text");
-    assert.match(payloads[0].messages[0].text, /目前無法產生回覆/);
+    assert.equal(payloads[0].messages[0].type, "flex");
+    assert.match(messageText(payloads[0].messages[0]), /目前無法產生回覆/);
     assert.equal(payloads[1].messages.length, 1);
-    assert.match(payloads[1].messages[0].text, /目前無法產生回覆/);
+    assert.match(messageText(payloads[1].messages[0]), /目前無法產生回覆/);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -984,7 +1004,7 @@ test("monthly expense list is a paginated visual Flex message", async () => {
     assert.doesNotMatch(firstText, /品項2/);
     assert.equal(firstText.match(/品項\d+/gu)?.length, 10);
     assert.match(firstText, /預算 NT\$10,000（已用 78%）/);
-    assert.ok(firstPage.quickReply.items.some((item) => item.action.text === "下一頁"));
+    assert.ok(flexButtonActions(firstPage).some((action) => action.text === "下一頁"));
 
     await sendWebhook(database, "下一頁", "event-monthly-list-next");
     const secondPage = replies.at(-1).messages[0];
@@ -1251,11 +1271,11 @@ test("model outage parses clear expense keywords into the normal confirmation fl
     await sendWebhook(database, "晚餐200", "event-fallback-expense");
     assert.equal(database.pendingExpenses.get(USER_ID).amount, 200);
     assert.equal(database.pendingExpenses.get(USER_ID).category, "吃喝");
-    assert.match(replies[0].messages[0].text, /指令記帳模式/);
+    assert.match(messageText(replies[0].messages[0]), /指令記帳模式/);
     const confirmation = replies[0].messages[1];
     assert.equal(confirmation.type, "text");
     assert.match(confirmation.text, /晚餐/);
-    const quickReplyLabels = confirmation.quickReply.items.map((item) => item.action.label);
+    const quickReplyLabels = flexButtonActions(confirmation).map((action) => action.label);
     assert.deepEqual(quickReplyLabels, ["確認記帳", "取消", "更改類別"]);
 
     await sendWebhook(database, "取消", "event-fallback-expense-cancel");
@@ -1263,7 +1283,7 @@ test("model outage parses clear expense keywords into the normal confirmation fl
     const categoryPrompt = replies.at(-1).messages[1];
     assert.match(categoryPrompt.text, /選擇類別/);
     assert.deepEqual(
-      categoryPrompt.quickReply.items.map((item) => item.action.label),
+      flexButtonActions(categoryPrompt).map((action) => action.label),
       ["購物", "吃喝", "交通", "娛樂", "生活", "學習", "醫療", "投資", "旅行", "取消"],
     );
     assert.equal(database.pendingExpenses.has(USER_ID), false);
@@ -1273,7 +1293,7 @@ test("model outage parses clear expense keywords into the normal confirmation fl
     assert.match(selectedCategory.text, /不明品項/);
     assert.match(selectedCategory.text, /購物/);
     assert.deepEqual(
-      selectedCategory.quickReply.items.map((item) => item.action.label),
+      flexButtonActions(selectedCategory).map((action) => action.label),
       ["確認記帳", "取消", "更改類別"],
     );
   } finally {
@@ -1303,16 +1323,17 @@ test("category corrections are learned only after confirmation and override futu
   try {
     await sendWebhook(database, "拿鐵 120", "event-category-learning-first");
     const initialPreview = replies[0].messages[0];
-    assert.match(initialPreview.text, /購物｜拿鐵/);
+    assert.match(initialPreview.text, /類別：購物/);
+    assert.match(initialPreview.text, /品項：拿鐵/);
     assert.deepEqual(
-      initialPreview.quickReply.items.map((item) => item.action.label),
+      flexButtonActions(initialPreview).map((action) => action.label),
       ["確認記帳", "取消", "更改類別"],
     );
 
     await sendWebhook(database, "更改類別", "event-category-learning-options");
     assert.deepEqual(
-      replies[1].messages[0].quickReply.items
-        .map((item) => item.action.text)
+      flexButtonActions(replies[1].messages[0])
+        .map((action) => action.text)
         .slice(0, 9),
       ["購物", "吃喝", "交通", "娛樂", "生活", "學習", "醫療", "投資", "旅行"],
     );
@@ -1320,9 +1341,10 @@ test("category corrections are learned only after confirmation and override futu
     await sendWebhook(database, "吃喝", "event-category-learning-select");
     assert.equal(database.pendingExpenses.get(USER_ID).category, "吃喝");
     assert.equal(database.expenseCategoryLearnings.size, 0);
-    assert.match(replies[2].messages[0].text, /吃喝｜拿鐵/);
+    assert.match(messageText(replies[2].messages[0]), /類別：吃喝/);
+    assert.match(messageText(replies[2].messages[0]), /品項：拿鐵/);
     assert.deepEqual(
-      replies[2].messages[0].quickReply.items.map((item) => item.action.label),
+      flexButtonActions(replies[2].messages[0]).map((action) => action.label),
       ["確認記帳", "取消", "更改類別"],
     );
 
@@ -1333,7 +1355,8 @@ test("category corrections are learned only after confirmation and override futu
     await sendWebhook(database, "拿鐵 80", "event-category-learning-repeat");
     assert.equal(database.pendingExpenses.get(USER_ID).amount, 80);
     assert.equal(database.pendingExpenses.get(USER_ID).category, "吃喝");
-    assert.match(replies[4].messages[0].text, /吃喝｜拿鐵/);
+    assert.match(messageText(replies[4].messages[0]), /類別：吃喝/);
+    assert.match(messageText(replies[4].messages[0]), /品項：拿鐵/);
 
     await sendWebhook(database, "公車 45", "event-category-learning-cancel-start");
     await sendWebhook(database, "更改類別", "event-category-learning-cancel-options");
@@ -1385,7 +1408,7 @@ test("unknown expense categories prompt choices for spaced and unspaced amount f
         "無法可靠判斷這筆記帳的類別，於下方選項選擇類別：",
       );
       assert.deepEqual(
-        prompt.quickReply.items.map((item) => item.action.label),
+        flexButtonActions(prompt).map((action) => action.label),
         ["購物", "吃喝", "交通", "娛樂", "生活", "學習", "醫療", "投資", "旅行", "取消"],
       );
       assert.equal(database.pendingExpenses.has(USER_ID), false);
@@ -1398,10 +1421,12 @@ test("unknown expense categories prompt choices for spaced and unspaced amount f
       await sendWebhook(database, "吃喝", `event-unknown-category-select-${index}`);
       const preview = replies.at(-1).messages[0];
       assert.ok(
-        preview.text.includes(`吃喝｜${input.description}｜NT$${input.amount}`),
+        preview.text.includes(
+          `類別：吃喝\n品項：${input.description}\n金額：NT$${input.amount}`,
+        ),
       );
       assert.deepEqual(
-        preview.quickReply.items.map((item) => item.action.label),
+        flexButtonActions(preview).map((action) => action.label),
         ["確認記帳", "取消", "更改類別"],
       );
       assert.equal(database.pendingExpenseCategoryRequests.has(USER_ID), false);
@@ -1442,8 +1467,8 @@ test("unknown questions are saved in D1 and shown in the authenticated dashboard
     assert.equal(database.unansweredQuestions.length, 1);
     assert.equal(database.unansweredQuestions[0].question, "能不能幫我規劃一趟旅行");
     assert.equal(database.pendingExpenses.has(USER_ID), false);
-    assert.match(replies[0].messages[0].text, /尚未建立記帳/);
-    assert.match(replies[0].messages[0].text, /購物、吃喝、交通、娛樂、生活、學習、醫療、投資、旅行/);
+    assert.match(messageText(replies[0].messages[0]), /尚未建立記帳/);
+    assert.match(messageText(replies[0].messages[0]), /購物、吃喝、交通、娛樂、生活、學習、醫療、投資、旅行/);
 
     const dashboardResponse = await worker.fetch(
       new Request("https://worker.test/api/dashboard?page=1", {
@@ -1591,7 +1616,7 @@ test("processing failures are recorded when the fallback reply is sent", async (
   try {
     await sendWebhook(database, "這筆訊息無法正常處理", "event-processing-failure");
     assert.equal(
-      replies[0].messages[0].text,
+      messageText(replies[0].messages[0]),
       "目前無法處理這則訊息，請稍後再試。",
     );
     assert.equal(database.unansweredQuestions[0].question, "這筆訊息無法正常處理");
@@ -1613,32 +1638,32 @@ test("function menu only shows report actions while quick entry still works dire
     await sendWebhook(database, "功能選單", "event-function-menu");
     const menuMessage = replies[0].messages[0];
     assert.deepEqual(
-      menuMessage.quickReply.items.map((item) => item.action.text),
+      flexButtonActions(menuMessage).map((action) => action.text),
       ["本月支出明細", "本月支出長條圖"],
     );
 
     await sendWebhook(database, "快速記帳", "event-quick-entry");
-    assert.match(replies[1].messages[0].text, /請輸入金額/);
+    assert.match(messageText(replies[1].messages[0]), /請輸入金額/);
     await sendWebhook(database, "250", "event-quick-entry-amount");
     assert.deepEqual(
-      replies[2].messages[0].quickReply.items
-        .map((item) => item.action.text)
+      flexButtonActions(replies[2].messages[0])
+        .map((action) => action.text)
         .filter((text) => text.startsWith("快速記帳類型:"))
         .map((text) => text.slice("快速記帳類型:".length)),
       ["購物", "吃喝", "交通", "娛樂", "生活", "學習", "醫療", "投資", "旅行"],
     );
-    assert.ok(replies[2].messages[0].quickReply.items.some(
-      (item) => item.action.text === "快速記帳類型:交通",
+    assert.ok(flexButtonActions(replies[2].messages[0]).some(
+      (action) => action.text === "快速記帳類型:交通",
     ));
     await sendWebhook(database, "快速記帳類型:交通", "event-quick-entry-category");
-    assert.match(replies[3].messages[0].text, /請輸入品項/);
+    assert.match(messageText(replies[3].messages[0]), /請輸入品項/);
     await sendWebhook(database, "公車", "event-quick-entry-item");
-    assert.ok(replies[4].messages[0].quickReply.items.some(
-      (item) => item.action.type === "datetimepicker",
+    assert.ok(flexButtonActions(replies[4].messages[0]).some(
+      (action) => action.type === "datetimepicker",
     ));
     await sendDatePostback(database, "2026-11-16", "event-quick-entry-date");
-    assert.ok(replies[5].messages[0].quickReply.items.some(
-      (item) => item.action.text === "確認",
+    assert.ok(flexButtonActions(replies[5].messages[0]).some(
+      (action) => action.text === "確認",
     ));
     assert.equal(database.pendingExpenses.get(USER_ID).amount, 250);
     assert.equal(database.pendingExpenses.get(USER_ID).category, "交通");
@@ -1667,10 +1692,10 @@ test("greetings and unclear repair requests receive helpful replies without bein
     await sendWebhook(database, "刪除所有記帳", "event-bulk-delete");
     await sendWebhook(database, "10月", "event-month-clarification");
 
-    assert.match(replies[0].messages[0].text, /你好/);
-    assert.match(replies[1].messages[0].text, /請補充品項與金額/);
-    assert.match(replies[2].messages[0].text, /不支援一次刪除所有記帳/);
-    assert.match(replies[3].messages[0].text, /10月統計/);
+    assert.match(messageText(replies[0].messages[0]), /你好/);
+    assert.match(messageText(replies[1].messages[0]), /請補充品項與金額/);
+    assert.match(messageText(replies[2].messages[0]), /不支援一次刪除所有記帳/);
+    assert.match(messageText(replies[3].messages[0]), /10月統計/);
     assert.equal(database.expenses.length, 0);
     assert.equal(database.unansweredQuestions.length, 0);
   } finally {
@@ -1723,7 +1748,7 @@ test("month-specific summary, expense list, and chart use the requested month", 
       "event-month-summary",
     );
     assert.ok(
-      replies[0].messages[0].text.includes(
+      messageText(replies[0].messages[0]).includes(
         `${previousMonth} 支出共 NT$500，共 1 筆`,
       ),
     );
@@ -1799,7 +1824,7 @@ test("historical month details use the visual list and keep the selected month w
     assert.match(firstText, new RegExp(`${previousMonth}-02`));
     assert.doesNotMatch(firstText, new RegExp(`${previousMonth}-01`));
     assert.equal(firstText.match(/歷史品項\d+/gu)?.length, 10);
-    assert.ok(firstPage.quickReply.items.some((item) => item.action.text === "下一頁"));
+    assert.ok(flexButtonActions(firstPage).some((action) => action.text === "下一頁"));
 
     await sendWebhook(database, "下一頁", "event-historical-month-page-two");
     const secondPage = replies.at(-1).messages[0];
@@ -1853,7 +1878,7 @@ test("yearly detail queries show a paginated visual list", async () => {
     assert.doesNotMatch(firstText, /年度品項1"/);
     assert.doesNotMatch(firstText, /其他年度品項/);
     assert.match(firstText, /合計 NT\$6,600/);
-    assert.ok(firstPage.quickReply.items.some((item) => item.action.text === "下一頁"));
+    assert.ok(flexButtonActions(firstPage).some((action) => action.text === "下一頁"));
 
     await sendWebhook(database, "下一頁", "event-year-expense-details-next");
     const secondPage = replies.at(-1).messages[0];

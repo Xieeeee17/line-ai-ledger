@@ -3,7 +3,16 @@ import {
   handleQuickExpenseDatePostback,
   recordUnansweredQuestion,
 } from "./expenses.ts";
-import type { Env, LineMessage, LineReply, LineWebhookEvent } from "./shared.ts";
+import type {
+  Env,
+  LineFlexButtonComponent,
+  LineFlexBoxComponent,
+  LineFlexMessage,
+  LineMessage,
+  LineReply,
+  LineTextMessage,
+  LineWebhookEvent,
+} from "./shared.ts";
 
 /**
  * 依序處理 LINE 傳來的事件。序列執行可保留同一使用者對話狀態的更新順序；
@@ -73,20 +82,20 @@ export async function replyToLine(replyToken: string, reply: LineReply, accessTo
 
   if (typeof reply === "string") {
     const text = reply.trim().slice(0, 5000);
-    messages = [{ type: "text", text: text || fallbackText }];
+    messages = [textMessageToFlex({ type: "text", text: text || fallbackText })];
   } else {
-    const normalized = reply
-      .map((message) =>
-        message.type === "text"
-          ? { ...message, text: message.text.trim().slice(0, 5000) }
-          : message,
-      )
-      .filter((message) =>
-        message.type !== "text" || message.text.length > 0,
-      );
+    const normalized: LineMessage[] = [];
+    for (const message of reply) {
+      if (message.type === "text") {
+        const text = message.text.trim().slice(0, 5000);
+        if (text) normalized.push(textMessageToFlex({ ...message, text }));
+      } else {
+        normalized.push(flexMessageWithFooterButtons(message));
+      }
+    }
     messages = normalized.length > 0
       ? normalized
-      : [{ type: "text", text: fallbackText }];
+      : [textMessageToFlex({ type: "text", text: fallbackText })];
   }
 
   const response = await fetch("https://api.line.me/v2/bot/message/reply", {
@@ -102,6 +111,98 @@ export async function replyToLine(replyToken: string, reply: LineReply, accessTo
     console.error("LINE reply failed", response.status, await response.text());
     throw new Error(`LINE reply failed with status ${response.status}`);
   }
+}
+
+function textMessageToFlex(message: LineTextMessage): LineFlexMessage {
+  const text = message.text || "目前無法產生回覆，請稍後再試。";
+  return {
+    type: "flex",
+    altText: text.slice(0, 1500),
+    contents: {
+      type: "bubble",
+      body: {
+        type: "box",
+        layout: "vertical",
+        spacing: "md",
+        paddingAll: "lg",
+        backgroundColor: "#ffffff",
+        contents: [
+          { type: "text", text: "Ledger", size: "xs", weight: "bold", color: "#176b58" },
+          { type: "separator", margin: "sm", color: "#e4eee9" },
+          { type: "text", text, size: "md", color: "#25332e", wrap: true },
+        ],
+      },
+      ...(message.quickReply?.items.length
+        ? { footer: quickReplyItemsToFooter(message.quickReply.items) }
+        : {}),
+    },
+  };
+}
+
+function flexMessageWithFooterButtons(message: LineFlexMessage): LineFlexMessage {
+  const items = message.quickReply?.items;
+  if (!items?.length) return message;
+
+  const buttonFooter = quickReplyItemsToFooter(items);
+  const existingFooter = message.contents.footer;
+  return {
+    type: message.type,
+    altText: message.altText,
+    contents: {
+      ...message.contents,
+      footer: existingFooter
+        ? { ...buttonFooter, contents: [existingFooter, ...buttonFooter.contents] }
+        : buttonFooter,
+    },
+  };
+}
+
+function quickReplyItemsToFooter(
+  items: NonNullable<LineTextMessage["quickReply"]>["items"],
+): LineFlexBoxComponent {
+  const rows: LineFlexBoxComponent[] = [];
+  for (let index = 0; index < items.length;) {
+    const first = items[index];
+    const rowCapacity = first.action.label.length <= 2 ? 3 : first.action.label.length <= 4 ? 2 : 1;
+    const maxLabelLength = rowCapacity === 3 ? 2 : 4;
+    const rowItems = [first];
+    while (rowItems.length < rowCapacity) {
+      const next = items[index + rowItems.length];
+      if (!next || next.action.label.length > maxLabelLength) break;
+      rowItems.push(next);
+    }
+    const buttons: LineFlexButtonComponent[] = rowItems.map(({ action }) => {
+      const emphasize = action.label === "確認" || action.label.startsWith("確認") || action.label === "存檔";
+      return {
+        type: "button",
+        flex: 1,
+        height: "sm",
+        adjustMode: "shrink-to-fit",
+        style: emphasize ? "primary" : "secondary",
+        ...(emphasize ? { color: "#176b58" } : {}),
+        action,
+      };
+    });
+    rows.push({
+      type: "box",
+      layout: "horizontal",
+      spacing: "sm",
+      contents: buttons,
+    });
+    index += rowItems.length;
+  }
+
+  return {
+    type: "box",
+    layout: "vertical",
+    spacing: "sm",
+    paddingAll: "md",
+    backgroundColor: "#f7faf8",
+    contents: [
+      { type: "separator", color: "#e4eee9" },
+      ...rows,
+    ],
+  };
 }
 
 export async function verifySignature(body: string, signature: string, secret: string): Promise<boolean> {

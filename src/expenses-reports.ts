@@ -129,50 +129,46 @@ export function buildExpenseDetailsFlex(options: ExpenseDetailsFlexOptions): Lin
       {
         type: "box",
         layout: "horizontal",
-        spacing: "sm",
+        spacing: "xs",
         contents: [
           {
-            type: "box",
-            layout: "vertical",
-            flex: 3,
-            spacing: "xs",
-            contents: [
-              {
-                type: "text",
-                text: expense.occurred_at.slice(0, 10),
-                size: "xs",
-                color: "#64727d",
-              },
-              {
-                type: "text",
-                text: expense.category,
-                size: "sm",
-                weight: "bold",
-                color:
-                  CATEGORY_CHART_COLORS[
-                    Math.max(
-                      0,
-                      CATEGORIES.indexOf(expense.category as (typeof CATEGORIES)[number]),
-                    )
-                  ],
-              },
-            ],
+            type: "text",
+            text: expense.occurred_at.slice(0, 10),
+            size: "xs",
+            color: "#64727d",
+            flex: 4,
+            wrap: true,
+          },
+          {
+            type: "text",
+            text: expense.category,
+            size: "xs",
+            weight: "bold",
+            flex: 2,
+            color:
+              CATEGORY_CHART_COLORS[
+                Math.max(
+                  0,
+                  CATEGORIES.indexOf(expense.category as (typeof CATEGORIES)[number]),
+                )
+              ],
+            wrap: true,
           },
           {
             type: "text",
             text: expense.description,
             size: "sm",
             weight: "bold",
-            flex: 5,
+            flex: 4,
             wrap: true,
           },
           {
             type: "text",
             text: `NT$${formatter.format(expense.amount)}`,
-            size: "sm",
+            size: "xs",
             weight: "bold",
             align: "end",
-            flex: 3,
+            flex: 4,
             wrap: true,
           },
         ],

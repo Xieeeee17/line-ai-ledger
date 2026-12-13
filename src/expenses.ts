@@ -14,6 +14,7 @@ import {
   getMonthlyExpensesPage,
   getMonthlySummary,
   getMonthlyTotal,
+  buildExpenseDetailsFlex,
   listRecentExpenses,
 } from "./expenses-reports.ts";
 import { GeminiUnavailableError, parseMessage } from "./gemini.ts";
@@ -888,7 +889,7 @@ function pendingExpenseConfirmationReply(
   expense: Pick<Expense, "amount" | "category" | "description" | "occurredAt">,
 ): LineReply {
   return quickReplyMessage(
-    `請確認這筆記帳：\n${expense.occurredAt.slice(0, 10)}｜${expense.category}｜${expense.description}｜NT$${expense.amount}`,
+    `請確認這筆記帳：\n日期：${expense.occurredAt.slice(0, 10)}\n類別：${expense.category}\n品項：${expense.description}\n金額：NT$${expense.amount}`,
     [
       { label: "確認記帳", text: "確認" },
       { label: "取消", text: "取消" },
@@ -1229,7 +1230,12 @@ async function findExpenseMatches(
 }
 
 function formatExpenseMatch(expense: ExpenseMatch): string {
-  return `${expense.occurred_at.slice(0, 10)}｜${expense.category}｜${expense.description}｜NT$${expense.amount}`;
+  return [
+    `日期：${expense.occurred_at.slice(0, 10)}`,
+    `類別：${expense.category}`,
+    `品項：${expense.description}`,
+    `金額：NT$${expense.amount}`,
+  ].join("\n");
 }
 
 async function requestExpenseDeletion(
@@ -1244,9 +1250,14 @@ async function requestExpenseDeletion(
   }
   if (results.length > 1) {
     return [
-      "找到多筆符合的記帳，為避免誤刪，請補充日期、品項或金額：",
-      ...results.slice(0, 5).map(formatExpenseMatch),
-    ].join("\n");
+      buildExpenseDetailsFlex({
+        title: "找到多筆符合的記帳",
+        totalAmount: results.reduce((sum, expense) => sum + expense.amount, 0),
+        totalCount: results.length,
+        expenses: results,
+        notice: "為避免誤刪，請補充日期、品項或金額：",
+      }),
+    ];
   }
 
   const expense = results[0];
@@ -1283,9 +1294,14 @@ async function requestExpenseEdit(
   }
   if (results.length > 1) {
     return [
-      "找到多筆符合的記帳，為避免修改錯誤，請補充日期、品項或金額：",
-      ...results.slice(0, 5).map(formatExpenseMatch),
-    ].join("\n");
+      buildExpenseDetailsFlex({
+        title: "找到多筆符合的記帳",
+        totalAmount: results.reduce((sum, expense) => sum + expense.amount, 0),
+        totalCount: results.length,
+        expenses: results,
+        notice: "為避免修改錯誤，請補充日期、品項或金額：",
+      }),
+    ];
   }
 
   const expense = results[0];
@@ -1343,7 +1359,7 @@ async function stageExpenseEdit(
     env.DB.prepare("DELETE FROM pending_expense_edit_targets WHERE user_id = ?").bind(userId),
   ]);
   return quickReplyMessage(
-    `請確認修改：\n原紀錄：${formatExpenseMatch(expense)}\n修改為：${next.occurredAt.slice(0, 10)}｜${next.category}｜${next.description}｜NT$${next.amount}`,
+    `請確認修改：\n原紀錄：\n${formatExpenseMatch(expense)}\n修改為：\n日期：${next.occurredAt.slice(0, 10)}\n類別：${next.category}\n品項：${next.description}\n金額：NT$${next.amount}`,
     [
       { label: "確認修改", text: "確認修改" },
       { label: "取消", text: "取消修改" },

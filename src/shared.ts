@@ -101,10 +101,29 @@ export interface LineFlexSeparatorComponent {
   color?: string;
 }
 
+export interface LineFlexButtonComponent {
+  type: "button";
+  action:
+    | { type: "message"; label: string; text: string }
+    | {
+        type: "datetimepicker";
+        label: string;
+        data: string;
+        mode: "date";
+        initial?: string;
+      };
+  style?: "primary" | "secondary" | "link";
+  color?: string;
+  height?: "sm" | "md";
+  adjustMode?: "shrink-to-fit";
+  flex?: number;
+}
+
 export type LineFlexComponent =
   | LineFlexTextComponent
   | LineFlexBoxComponent
-  | LineFlexSeparatorComponent;
+  | LineFlexSeparatorComponent
+  | LineFlexButtonComponent;
 
 export interface LineFlexMessage {
   type: "flex";
@@ -113,6 +132,7 @@ export interface LineFlexMessage {
   contents: {
     type: "bubble";
     body: LineFlexBoxComponent;
+    footer?: LineFlexBoxComponent;
   };
 }
 
