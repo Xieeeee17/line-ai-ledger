@@ -9,6 +9,7 @@ import {
   setupLineRichMenu,
 } from "./dashboard.ts";
 import { processEvents, verifySignature } from "./line.ts";
+import { getLiffDashboardData, getLiffUserId } from "./liff.ts";
 import type { Env, LineWebhookEvent } from "./shared.ts";
 
 /**
@@ -24,16 +25,44 @@ export default {
       return Response.json({ status: "ok", service: "line-ai-ledger" });
     }
 
-    // 儀表板 HTML 與其所有資料／操作 API 都必須先通過同一個密碼驗證。
-    if (url.pathname === "/dashboard" || url.pathname === "/dashboard.html") {
+    // LIFF 首頁公開載入；敏感資料 API 另以 LINE ID token 驗證登入者。
+    if (url.pathname === "/dashboard") {
+      if (request.method !== "GET") {
+        return new Response("Method not allowed", { status: 405 });
+      }
+      // Workers Assets 預設會將 .html 重新導向到無副檔名路徑；用正規路徑取檔，
+      // 否則回到 Worker 後會再次取 .html，造成重新導向循環。
+      const asset = await env.ASSETS.fetch(new Request(new URL("/liff-dashboard", request.url), request));
+      const headers = new Headers(asset.headers);
+      headers.set("Cache-Control", "no-store");
+      return new Response(asset.body, { status: asset.status, statusText: asset.statusText, headers });
+    }
+
+    // 舊管理頁保留在獨立路徑，仍使用 Basic Auth；LIFF 使用者不會看到管理資料。
+    if (
+      url.pathname === "/admin" ||
+      url.pathname === "/admin-dashboard" ||
+      url.pathname === "/admin-dashboard.html" ||
+      url.pathname === "/dashboard.html"
+    ) {
       if (request.method !== "GET") {
         return new Response("Method not allowed", { status: 405 });
       }
       const authError = dashboardAuthError(request, env);
-      if (authError) {
-        return authError;
+      if (authError) return authError;
+      const asset = await env.ASSETS.fetch(new Request(new URL("/admin-dashboard", request.url), request));
+      const headers = new Headers(asset.headers);
+      headers.set("Cache-Control", "no-store");
+      return new Response(asset.body, { status: asset.status, statusText: asset.statusText, headers });
+    }
+
+    if (url.pathname === "/api/liff/dashboard") {
+      if (request.method !== "GET") {
+        return new Response("Method not allowed", { status: 405 });
       }
-      return env.ASSETS.fetch(new Request(new URL("/dashboard", request.url), request));
+      const userId = await getLiffUserId(request);
+      if (typeof userId !== "string") return userId;
+      return getLiffDashboardData(userId, env, url.searchParams);
     }
 
     if (url.pathname === "/api/dashboard") {

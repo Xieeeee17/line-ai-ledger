@@ -1,5 +1,5 @@
 import { restoreExpense, getMonthlyCategoryAmounts } from "./expenses.ts";
-import { CATEGORIES, EXPENSES_PAGE_SIZE } from "./shared.ts";
+import { CATEGORIES, EXPENSES_PAGE_SIZE, LIFF_URL } from "./shared.ts";
 import { isDate, taipeiDate } from "./shared.ts";
 import type { Env } from "./shared.ts";
 
@@ -10,11 +10,15 @@ const RICH_MENU_LAYOUT = {
   chatBarText: "記帳功能",
   areas: [
     {
-      bounds: { x: 0, y: 0, width: 1250, height: 843 },
+      bounds: { x: 0, y: 0, width: 833, height: 843 },
       action: { type: "message", text: "本月支出明細" },
     },
     {
-      bounds: { x: 1250, y: 0, width: 1250, height: 843 },
+      bounds: { x: 833, y: 0, width: 834, height: 843 },
+      action: { type: "uri", label: "個人儀表板", uri: LIFF_URL },
+    },
+    {
+      bounds: { x: 1667, y: 0, width: 833, height: 843 },
       action: { type: "message", text: "本月支出長條圖" },
     },
   ],
@@ -46,12 +50,12 @@ export function dashboardAuthError(request: Request, env: Env): Response | null 
 
 export async function setupLineRichMenu(env: Env, requestUrl: string): Promise<Response> {
   // 設定流程可重複執行：先檢查既有選單版型，只有版型過期時才建立替代選單。
-  if (!env.LINE_CHANNEL_ACCESS_TOKEN || !env.LINE_ALLOWED_USER_ID) {
+  if (!env.LINE_CHANNEL_ACCESS_TOKEN) {
     return new Response("LINE rich menu configuration is incomplete", { status: 503 });
   }
 
   let replacementMenuId: string | null = null;
-  let replacementLinked = false;
+  let replacementActivated = false;
   let previousMenuId: string | null = null;
   try {
     let config = await env.DB.prepare(
@@ -76,7 +80,7 @@ export async function setupLineRichMenu(env: Env, requestUrl: string): Promise<R
     }
 
     if (needsReplacement) {
-      // 首次設定或版型變更時建立新選單；先完成新選單再切換使用者，避免留下空窗。
+      // 首次設定或版型變更時建立新選單；先完成新選單再切換預設選單，避免留下空窗。
       const createResponse = await fetch("https://api.line.me/v2/bot/richmenu", {
         method: "POST",
         headers: {
@@ -145,23 +149,24 @@ export async function setupLineRichMenu(env: Env, requestUrl: string): Promise<R
       }
     }
 
-    // 將選單綁定到設定中的單一允許使用者，而非廣播或其他帳號。
-    const linkResponse = await fetch(
-      `https://api.line.me/v2/bot/user/${encodeURIComponent(env.LINE_ALLOWED_USER_ID)}/richmenu/${encodeURIComponent(activeConfig.rich_menu_id)}`,
+    // 設為預設選單，讓所有開啟官方帳號聊天室的用戶都看見相同入口。
+    const activateResponse = await fetch(
+      `https://api.line.me/v2/bot/user/all/richmenu/${encodeURIComponent(activeConfig.rich_menu_id)}`,
       {
         method: "POST",
         headers: { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
       },
     );
-    if (!linkResponse.ok) {
-      const failure = await lineApiFailure(linkResponse, "Linking LINE rich menu to the allowed user");
+    if (!activateResponse.ok) {
+      const failure = await lineApiFailure(activateResponse, "Setting default LINE rich menu");
       if (replacementMenuId) {
         await deleteUnlinkedRichMenu(replacementMenuId, env.LINE_CHANNEL_ACCESS_TOKEN);
       }
       return failure;
     }
+    replacementActivated = true;
+
     if (replacementMenuId) {
-      replacementLinked = true;
       await env.DB.prepare(
         `INSERT INTO line_rich_menu_config (id, rich_menu_id, image_uploaded)
          VALUES (1, ?, 1)
@@ -171,8 +176,24 @@ export async function setupLineRichMenu(env: Env, requestUrl: string): Promise<R
       )
         .bind(replacementMenuId)
         .run();
+    }
 
-      // 新選單已連結並寫入設定後，再移除舊資源；刪除失敗不影響目前可用選單。
+    // 舊版曾替管理者設定個人選單；解除後他也會改用新的全體預設選單。
+    if (env.LINE_ALLOWED_USER_ID) {
+      const unlinkResponse = await fetch(
+        `https://api.line.me/v2/bot/user/${encodeURIComponent(env.LINE_ALLOWED_USER_ID)}/richmenu`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+        },
+      );
+      if (!unlinkResponse.ok && unlinkResponse.status !== 404) {
+        return lineApiFailure(unlinkResponse, "Unlinking previous per-user LINE rich menu");
+      }
+    }
+
+    if (replacementMenuId) {
+      // 新選單已設為預設並寫入設定後，再移除舊資源。
       if (previousMenuId && previousMenuId !== replacementMenuId) {
         await deleteUnlinkedRichMenu(previousMenuId, env.LINE_CHANNEL_ACCESS_TOKEN);
       }
@@ -182,7 +203,7 @@ export async function setupLineRichMenu(env: Env, requestUrl: string): Promise<R
       { headers: { "Cache-Control": "no-store" } },
     );
   } catch (error) {
-    if (replacementMenuId && !replacementLinked) {
+    if (replacementMenuId && !replacementActivated) {
       await deleteUnlinkedRichMenu(replacementMenuId, env.LINE_CHANNEL_ACCESS_TOKEN);
     }
     console.error("LINE rich menu setup failed", error);
@@ -208,18 +229,25 @@ function hasCurrentRichMenuLayout(value: unknown): boolean {
   }
 
   return menu.areas.every((area, index) => {
-    if (typeof area !== "object" || area === null || !("action" in area)) {
+    if (typeof area !== "object" || area === null || !("action" in area) || !("bounds" in area)) {
+      return false;
+    }
+    const expected = RICH_MENU_LAYOUT.areas[index];
+    const bounds = area.bounds;
+    if (
+      typeof bounds !== "object" || bounds === null ||
+      !("x" in bounds) || !("y" in bounds) || !("width" in bounds) || !("height" in bounds) ||
+      bounds.x !== expected.bounds.x || bounds.y !== expected.bounds.y ||
+      bounds.width !== expected.bounds.width || bounds.height !== expected.bounds.height
+    ) {
       return false;
     }
     const action = area.action;
-    return (
-      typeof action === "object" &&
-      action !== null &&
-      "type" in action &&
-      action.type === "message" &&
-      "text" in action &&
-      action.text === RICH_MENU_LAYOUT.areas[index].action.text
-    );
+    if (typeof action !== "object" || action === null || !("type" in action)) return false;
+    if (expected.action.type === "uri") {
+      return action.type === "uri" && "uri" in action && action.uri === expected.action.uri;
+    }
+    return action.type === "message" && "text" in action && action.text === expected.action.text;
   });
 }
 

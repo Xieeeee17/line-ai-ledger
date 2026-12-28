@@ -21,6 +21,7 @@ import { GeminiUnavailableError, parseMessage } from "./gemini.ts";
 import {
   CATEGORIES,
   FUNCTION_MENU_ACTIONS,
+  LIFF_URL,
   MANUAL_EXPENSE_PATTERN,
   MAX_AMOUNT,
   PENDING_EDIT_TARGET_MINUTES,
@@ -36,6 +37,7 @@ import type {
   ExpenseMatch,
   LineReply,
   ParsedMessage,
+  QuickReplyAction,
   QuickExpenseSession,
 } from "./shared.ts";
 
@@ -460,7 +462,7 @@ function addNotice(reply: LineReply, notice: string): LineReply {
 
 function quickReplyMessage(
   text: string,
-  actions: { label: string; text: string }[],
+  actions: QuickReplyAction[],
 ): LineReply {
   return [
     {
@@ -539,6 +541,11 @@ async function handleLocalCommand(
   }
   if (["選單", "功能選單", "menu"].includes(command)) {
     return quickReplyMessage("請選擇功能：", FUNCTION_MENU_ACTIONS);
+  }
+  if (["儀表板", "開啟記帳儀表板"].includes(text)) {
+    return quickReplyMessage("點擊下方按鈕開啟個人記帳儀表板：", [
+      { label: "開啟儀表板", uri: LIFF_URL },
+    ]);
   }
   if (text === "指令格式") return getManualCommandHelp();
   if (text === "更改類別") return showPendingExpenseCategories(userId, env);

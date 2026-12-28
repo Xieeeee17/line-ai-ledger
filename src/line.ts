@@ -16,7 +16,7 @@ import type {
 
 /**
  * 依序處理 LINE 傳來的事件。序列執行可保留同一使用者對話狀態的更新順序；
- * 白名單檢查與事件去重則避免未授權或重送事件觸發資料操作。
+ * 使用 LINE userId 隔離每位使用者的資料，並用事件去重避免 webhook 重送造成重複操作。
  */
 export async function processEvents(events: LineWebhookEvent[], env: Env): Promise<void> {
   for (const event of events) {
@@ -27,11 +27,9 @@ export async function processEvents(events: LineWebhookEvent[], env: Env): Promi
       continue;
     }
 
-    // 限定單一已設定的 LINE 使用者，其他來源不會進入記帳或資料查詢流程。
+    // LINE webhook 簽章已在入口驗證；每個事件都以自己的 LINE userId 隔離資料。
     const userId = event.source?.userId;
-    if (!userId || userId !== env.LINE_ALLOWED_USER_ID) {
-      continue;
-    }
+    if (!userId) continue;
 
     const eventId = event.webhookEventId;
     if (eventId) {

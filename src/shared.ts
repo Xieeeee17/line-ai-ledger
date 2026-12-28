@@ -57,6 +57,7 @@ export interface LineQuickReplyItem {
   type: "action";
   action:
     | { type: "message"; label: string; text: string }
+    | { type: "uri"; label: string; uri: string }
     | {
         type: "datetimepicker";
         label: string;
@@ -105,6 +106,7 @@ export interface LineFlexButtonComponent {
   type: "button";
   action:
     | { type: "message"; label: string; text: string }
+    | { type: "uri"; label: string; uri: string }
     | {
         type: "datetimepicker";
         label: string;
@@ -206,7 +208,13 @@ export const MANUAL_EXPENSE_PATTERN = new RegExp(
   `^指令記帳\\s+(\\d{1,9})\\s+(${CATEGORIES.join("|")})\\s+(.+?)(?:\\s+(\\d{4}-\\d{2}-\\d{2}))?$`,
   "u",
 );
+export const LIFF_ID = "2013180256-gmoD3KCw";
+export const LIFF_URL = `https://liff.line.me/${LIFF_ID}`;
+export type QuickReplyAction =
+  | { label: string; text: string }
+  | { label: string; uri: string };
 export const FUNCTION_MENU_ACTIONS = [
+  { label: "開啟記帳儀表板", uri: LIFF_URL },
   { label: "本月支出明細", text: "本月支出明細" },
   { label: "本月支出長條圖", text: "本月支出長條圖" },
 ];
@@ -227,10 +235,12 @@ export interface ExpenseMatch {
   occurred_at: string;
 }
 
-export function makeQuickReplyItems(actions: { label: string; text: string }[]): LineQuickReplyItem[] {
+export function makeQuickReplyItems(actions: QuickReplyAction[]): LineQuickReplyItem[] {
   return actions.map((action) => ({
     type: "action",
-    action: { type: "message", label: action.label, text: action.text },
+    action: "text" in action
+      ? { type: "message", label: action.label, text: action.text }
+      : { type: "uri", label: action.label, uri: action.uri },
   }));
 }
 
